@@ -1273,12 +1273,19 @@ body {
   min-width: 0;
   border: none;
   outline: none;
+  box-shadow: none;
   background: transparent;
   font: inherit;
   font-size: 0.86rem;
   color: var(--text-primary);
   cursor: text;
   padding: 0;
+}
+
+.info-inline-date-input:focus,
+.info-inline-date-input:focus-visible {
+  outline: none;
+  box-shadow: none;
 }
 
 .info-inline-tags {
@@ -1402,6 +1409,15 @@ body {
   outline: none;
   background-color: var(--bg-surface);
   border-color: var(--accent);
+}
+
+.custom-select-compact.is-open .custom-select-trigger,
+.custom-select-compact .custom-select-trigger:focus,
+.custom-select-compact .custom-select-trigger:focus-visible {
+  outline: none;
+  box-shadow: none;
+  background-color: transparent;
+  border-color: transparent;
 }
 
 .custom-select-trigger.is-dirty {

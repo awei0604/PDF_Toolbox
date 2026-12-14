@@ -15,7 +15,17 @@ import {
   type DateMode,
 } from "../utils/metadata";
 
-const LANG_SUGGESTIONS = ["zh-TW", "zh-CN", "en-US", "en-GB", "ja-JP", "ko-KR", "fr-FR", "de-DE"];
+const LANG_OPTIONS = [
+  { value: "", label: "未指定" },
+  { value: "zh-TW", label: "繁體中文 (zh-TW)" },
+  { value: "zh-CN", label: "簡體中文 (zh-CN)" },
+  { value: "en-US", label: "英文 (en-US)" },
+  { value: "en-GB", label: "英文 (en-GB)" },
+  { value: "ja-JP", label: "日文 (ja-JP)" },
+  { value: "ko-KR", label: "韓文 (ko-KR)" },
+  { value: "fr-FR", label: "法文 (fr-FR)" },
+  { value: "de-DE", label: "德文 (de-DE)" },
+];
 
 function describePrint(p: PermissionsInfo): string {
   if (p.printHigh) return "允許（高品質）";
@@ -391,27 +401,19 @@ export default function MetadataPanel({ info, locked }: MetadataPanelProps) {
 
         <GroupTitle>進階設定</GroupTitle>
         <InlineRow label="文件語言" error={errors.lang}>
-          <div
-            className={`info-inline-box${draft.lang !== baseline.lang ? " is-dirty" : ""}${errors.lang ? " has-error" : ""}`}
-            title={draft.lang || undefined}
-          >
-            <input
-              type="text"
-              className="info-inline-input"
-              list="pdf-lang-suggestions"
-              value={draft.lang}
-              placeholder="例如 zh-TW、en-US"
-              disabled={saving}
-              aria-label="文件語言"
-              title={draft.lang || undefined}
-              onChange={(e) => patchDraft({ lang: e.target.value })}
-            />
-            <datalist id="pdf-lang-suggestions">
-              {LANG_SUGGESTIONS.map((l) => (
-                <option key={l} value={l} />
-              ))}
-            </datalist>
-          </div>
+          <CustomSelect
+            value={draft.lang}
+            options={
+              draft.lang && !LANG_OPTIONS.some((o) => o.value === draft.lang)
+                ? [...LANG_OPTIONS, { value: draft.lang, label: draft.lang }]
+                : LANG_OPTIONS
+            }
+            disabled={saving}
+            dirty={draft.lang !== baseline.lang}
+            hasError={Boolean(errors.lang)}
+            ariaLabel="文件語言"
+            onChange={(next) => patchDraft({ lang: next })}
+          />
         </InlineRow>
         {selectRow("閱讀方向", "direction", DIRECTION_LABELS, ["default", "l2r", "r2l"])}
 
