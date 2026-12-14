@@ -1,5 +1,6 @@
 use crate::engines::{
-    ghostscript::GhostscriptAdapter, qpdf::QpdfAdapter, EngineStatus, PdfEngineAdapter,
+    ghostscript::GhostscriptAdapter, pdf_image::NativePdfImageAdapter, qpdf::QpdfAdapter,
+    EngineStatus, PdfEngineAdapter,
 };
 use crate::fs_safe::{clear_temp_dir, inspect_temp_dir, TempDirStats};
 use serde::Serialize;
@@ -18,16 +19,18 @@ pub struct SystemHealthResponse {
 #[tauri::command]
 pub async fn inspect_system_health(app: tauri::AppHandle) -> Result<SystemHealthResponse, String> {
     let resource_dir = app.path().resource_dir().ok();
-    let qpdf = QpdfAdapter::new(resource_dir);
+    let qpdf = QpdfAdapter::new(resource_dir.clone());
+    let native_img = NativePdfImageAdapter::new(resource_dir);
     let gs = GhostscriptAdapter::new();
 
-    let (qpdf_status, gs_status) = tokio::join!(qpdf.inspect(), gs.inspect());
+    let (qpdf_status, native_img_status, gs_status) =
+        tokio::join!(qpdf.inspect(), native_img.inspect(), gs.inspect());
 
     Ok(SystemHealthResponse {
         app_version: app.package_info().version.to_string(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
-        engines: vec![qpdf_status, gs_status],
+        engines: vec![qpdf_status, native_img_status, gs_status],
     })
 }
 

@@ -37,7 +37,6 @@ function badgeClass(status: FileJobStatus): string {
 }
 
 export default function CompressPage({ isDragging }: CompressPageProps) {
-  const health = useAppStore((s) => s.health);
   const defaultOutputDir = useAppStore((s) => s.defaultOutputDir);
   const files = useCompressStore((s) => s.files);
   const inspectingFiles = useCompressStore((s) => s.inspectingFiles);
@@ -61,8 +60,6 @@ export default function CompressPage({ isDragging }: CompressPageProps) {
   const [revealError, setRevealError] = useState<string | null>(null);
 
   const isRunning = activeBatchId !== null;
-  const gsAvailable =
-    health?.engines.some((e) => e.id === "ghostscript" && e.available) ?? false;
   const runnableCount = files.filter((f) => f.status !== "invalid").length;
 
   async function handleSelectFiles() {
@@ -98,37 +95,31 @@ export default function CompressPage({ isDragging }: CompressPageProps) {
     key: CompressionModeKey;
     title: string;
     desc: string;
-    requiresGs: boolean;
   }> = [
     {
       key: "structureOnly",
       title: "結構最佳化",
-      desc: "由 qpdf 重新壓縮物件串流，不降低圖片畫質。",
-      requiresGs: false,
+      desc: "由 qpdf 重新壓縮物件串流，完全不降低圖片畫質。",
     },
     {
       key: "light",
       title: "輕度壓縮",
       desc: "150 DPI · 品質 85，優先保留圖片細節。",
-      requiresGs: true,
     },
     {
       key: "standard",
       title: "標準壓縮",
       desc: "120 DPI · 品質 75，兼顧容量與可讀性。",
-      requiresGs: true,
     },
     {
       key: "strong",
       title: "強力壓縮",
-      desc: "72 DPI · 品質 55，大幅縮小但可能影響畫質。",
-      requiresGs: true,
+      desc: "72 DPI · 品質 55，大幅縮小圖片但可能影響畫質。",
     },
     {
       key: "custom",
       title: "自訂參數",
       desc: "自行設定圖片 DPI 與 JPEG 品質。",
-      requiresGs: true,
     },
   ];
 
@@ -239,31 +230,22 @@ export default function CompressPage({ isDragging }: CompressPageProps) {
             <h2 className="section-title">壓縮模式</h2>
           </div>
 
-          {!gsAvailable && (
-            <div className="notice notice-info">
-              目前僅啟用「結構最佳化」。其餘圖片降採樣模式需系統另行安裝 Ghostscript。
-            </div>
-          )}
-
           <div className="mode-grid">
-            {modeOptions.map((opt) => {
-              const disabled = isRunning || (opt.requiresGs && !gsAvailable);
-              return (
-                <button
-                  key={opt.key}
-                  type="button"
-                  className={`mode-option ${mode === opt.key ? "selected" : ""}`}
-                  disabled={disabled}
-                  onClick={() => setMode(opt.key)}
-                >
-                  <div className="mode-option-title">{opt.title}</div>
-                  <div className="mode-option-desc">{opt.desc}</div>
-                </button>
-              );
-            })}
+            {modeOptions.map((opt) => (
+              <button
+                key={opt.key}
+                type="button"
+                className={`mode-option ${mode === opt.key ? "selected" : ""}`}
+                disabled={isRunning}
+                onClick={() => setMode(opt.key)}
+              >
+                <div className="mode-option-title">{opt.title}</div>
+                <div className="mode-option-desc">{opt.desc}</div>
+              </button>
+            ))}
           </div>
 
-          {mode === "custom" && gsAvailable && (
+          {mode === "custom" && (
             <div className="inline-fields">
               <label className="field-label">
                 圖片解析度 DPI

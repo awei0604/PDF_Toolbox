@@ -1,13 +1,20 @@
 use crate::engines::{
     ghostscript::{GhostscriptAdapter, GhostscriptCompressInput, GhostscriptPreset},
+    pdf_image::{
+        ImageCompressParams, ImageProgressCallback, NativeImageCompressInput,
+        NativePdfImageAdapter,
+    },
     qpdf::{QpdfAdapter, QpdfInput},
     CancellationToken, EngineError, PdfEngineAdapter,
 };
-use crate::fs_safe::{cleanup_temp_file, commit_temp_to_output, create_temp_pdf_path, resolve_safe_output_path};
+use crate::fs_safe::{
+    cleanup_temp_file, commit_temp_to_output, create_temp_pdf_path, resolve_safe_output_path,
+};
 use crate::tasks::TaskRegistry;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 #[derive(Debug, Clone, Serialize)]
@@ -177,17 +184,6 @@ pub async fn start_compression_batch(
         return Err("找不到可用的 qpdf 引擎，請於設定頁檢查引擎狀態。".to_string());
     }
 
-    let needs_gs = !matches!(request.mode, CompressionMode::StructureOnly);
-    if needs_gs {
-        let gs = GhostscriptAdapter::new();
-        if !gs.inspect().await.available {
-            return Err(
-                "所選壓縮模式需要系統安裝可選外部引擎 Ghostscript；請改用「結構最佳化（無損）」或先安裝 Ghostscript。"
-                    .to_string(),
-            );
-        }
-    }
-
     let batch_id = request
         .batch_id
         .clone()
@@ -210,8 +206,10 @@ async fn run_batch(
     request: CompressionBatchRequest,
     cancel: CancellationToken,
 ) {
-    let qpdf = QpdfAdapter::new(resource_dir);
+    let qpdf = QpdfAdapter::new(resource_dir.clone());
+    let native_img = NativePdfImageAdapter::new(resource_dir);
     let gs = GhostscriptAdapter::new();
+    let use_gs = gs.inspect().await.available;
     let output_dir_path = request.output_dir.as_deref().map(PathBuf::from);
     let mut was_cancelled = false;
 
@@ -241,8 +239,9 @@ async fn run_batch(
         }
 
         let stage_label = match request.mode {
-            CompressionMode::StructureOnly => "正在進行 PDF 結構最佳化（qpdf）...",
-            _ => "正在進行圖片重新取樣與壓縮（Ghostscript）...",
+            CompressionMode::StructureOnly => "正在進行結構最佳化...",
+            _ if use_gs => "正在進行圖片重新取樣與壓縮...",
+            _ => "正在解析文件與壓縮內嵌圖片...",
         };
 
         let _ = app.emit(
@@ -262,12 +261,37 @@ async fn run_batch(
             },
         );
 
+        let app_for_cb = app.clone();
+        let batch_for_cb = batch_id.clone();
+        let item_for_cb = item.id.clone();
+        let progress_cb: ImageProgressCallback = Arc::new(move |current, total| {
+            let _ = app_for_cb.emit(
+                "compression-progress",
+                CompressionProgressEvent {
+                    batch_id: batch_for_cb.clone(),
+                    item_id: item_for_cb.clone(),
+                    status: "processing".to_string(),
+                    stage: Some(format!("正在壓縮圖片 {current} / {total}...")),
+                    original_bytes,
+                    output_bytes: None,
+                    saved_bytes: None,
+                    saved_percent: None,
+                    reduced: None,
+                    output_path: None,
+                    error: None,
+                },
+            );
+        });
+
         let result = process_single_file(
             &qpdf,
+            &native_img,
             &gs,
+            use_gs,
             &input_path,
             output_dir_path.as_deref(),
             &request.mode,
+            Some(progress_cb),
             cancel.clone(),
         )
         .await;
@@ -291,7 +315,7 @@ async fn run_batch(
                         stage: Some(if reduced {
                             "壓縮完成".to_string()
                         } else {
-                            "已完成（檔案未縮小）".to_string()
+                            "已完成 · 檔案未縮小".to_string()
                         }),
                         original_bytes,
                         output_bytes: Some(output_bytes),
@@ -363,10 +387,13 @@ enum SingleFileError {
 
 async fn process_single_file(
     qpdf: &QpdfAdapter,
+    native_img: &NativePdfImageAdapter,
     gs: &GhostscriptAdapter,
+    use_gs: bool,
     input_path: &Path,
     output_dir: Option<&Path>,
     mode: &CompressionMode,
+    on_progress: Option<ImageProgressCallback>,
     cancel: CancellationToken,
 ) -> Result<(PathBuf, u64), SingleFileError> {
     let dest_path = resolve_safe_output_path(input_path, output_dir, "_compressed")
@@ -386,53 +413,51 @@ async fn process_single_file(
             )
             .await
             .map(|_| ()),
-        CompressionMode::Light => gs
-            .execute(
+        _ if use_gs => {
+            let preset = match mode {
+                CompressionMode::Light => GhostscriptPreset::Light,
+                CompressionMode::Standard => GhostscriptPreset::Standard,
+                CompressionMode::Strong => GhostscriptPreset::Strong,
+                CompressionMode::Custom { dpi, jpeg_quality } => GhostscriptPreset::Custom {
+                    dpi: *dpi,
+                    jpeg_quality: *jpeg_quality,
+                },
+                CompressionMode::StructureOnly => unreachable!(),
+            };
+            gs.execute(
                 GhostscriptCompressInput {
                     input_path: input_path.to_path_buf(),
                     output_path: temp_path.clone(),
-                    preset: GhostscriptPreset::Light,
+                    preset,
                 },
                 cancel.clone(),
             )
             .await
-            .map(|_| ()),
-        CompressionMode::Standard => gs
-            .execute(
-                GhostscriptCompressInput {
-                    input_path: input_path.to_path_buf(),
-                    output_path: temp_path.clone(),
-                    preset: GhostscriptPreset::Standard,
-                },
-                cancel.clone(),
-            )
-            .await
-            .map(|_| ()),
-        CompressionMode::Strong => gs
-            .execute(
-                GhostscriptCompressInput {
-                    input_path: input_path.to_path_buf(),
-                    output_path: temp_path.clone(),
-                    preset: GhostscriptPreset::Strong,
-                },
-                cancel.clone(),
-            )
-            .await
-            .map(|_| ()),
-        CompressionMode::Custom { dpi, jpeg_quality } => gs
-            .execute(
-                GhostscriptCompressInput {
-                    input_path: input_path.to_path_buf(),
-                    output_path: temp_path.clone(),
-                    preset: GhostscriptPreset::Custom {
-                        dpi: *dpi,
-                        jpeg_quality: *jpeg_quality,
+            .map(|_| ())
+        }
+        _ => {
+            let params = match mode {
+                CompressionMode::Light => ImageCompressParams::light(),
+                CompressionMode::Standard => ImageCompressParams::standard(),
+                CompressionMode::Strong => ImageCompressParams::strong(),
+                CompressionMode::Custom { dpi, jpeg_quality } => {
+                    ImageCompressParams::custom(*dpi, *jpeg_quality)
+                }
+                CompressionMode::StructureOnly => unreachable!(),
+            };
+            native_img
+                .execute(
+                    NativeImageCompressInput {
+                        input_path: input_path.to_path_buf(),
+                        output_path: temp_path.clone(),
+                        params,
+                        on_progress,
                     },
-                },
-                cancel.clone(),
-            )
-            .await
-            .map(|_| ()),
+                    cancel.clone(),
+                )
+                .await
+                .map(|_| ())
+        }
     };
 
     if let Err(err) = exec_res {
@@ -504,15 +529,19 @@ mod tests {
         fs::write(&corrupt_pdf, b"not a valid pdf content").unwrap();
 
         let qpdf = QpdfAdapter::new(None);
+        let native_img = NativePdfImageAdapter::new(None);
         let gs = GhostscriptAdapter::new();
         let (_tx, cancel) = CancellationToken::pair();
 
         let res = process_single_file(
             &qpdf,
+            &native_img,
             &gs,
+            false,
             &corrupt_pdf,
             Some(&dir),
             &CompressionMode::StructureOnly,
+            None,
             cancel,
         )
         .await;
@@ -537,16 +566,20 @@ mod tests {
         fs::write(&src, b"%PDF-1.4\n").unwrap();
 
         let qpdf = QpdfAdapter::new(None);
+        let native_img = NativePdfImageAdapter::new(None);
         let gs = GhostscriptAdapter::new();
         let (tx, cancel) = CancellationToken::pair();
         let _ = tx.send(true);
 
         let res = process_single_file(
             &qpdf,
+            &native_img,
             &gs,
+            false,
             &src,
             Some(&dir),
             &CompressionMode::StructureOnly,
+            None,
             cancel,
         )
         .await;

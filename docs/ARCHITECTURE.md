@@ -35,7 +35,8 @@ PDF Toolbox 為一款本機優先（Local-First）的 Windows 10 / 11 x64 桌面
 | 前端介面 | React + TypeScript + Vite | 使用者介面、設計系統與本機狀態管理 |
 | 預覽引擎 | PDF.js (`pdfjs-dist`) | 頁面渲染、縮圖產生與支援範圍內之文字擷取（不負責寫入編輯） |
 | 結構引擎 | qpdf (`qpdf.exe` 12.4.3) | PDF 結構檢查、無損結構最佳化、合併、分割、頁面操作與加密 |
-| 重製引擎 | Ghostscript（可選） | 圖片重新取樣與有損壓縮；因 AGPL/商業授權條款，未確認前不納入正式發行包 |
+| 內建圖片引擎 | `NativePdfImageAdapter` (`lopdf` + `image`) | 解析頁面實際渲染尺寸（CTM `cm`/`Do`）、內嵌圖片 DPI 降採樣與 JPEG 重編碼，保留文字與向量圖 |
+| 外部重製引擎 | Ghostscript（可選） | 若使用者本機已安裝則可作為替代圖片重製引擎；因 AGPL 授權不納入發行包 |
 
 ## 3. Engine Adapter 設計原則
 

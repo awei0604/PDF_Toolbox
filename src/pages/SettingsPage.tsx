@@ -2,7 +2,8 @@ import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { useAppStore } from "../store/useAppStore";
-import type { TempDirStats } from "../types";
+import { useCompressStore } from "../store/useCompressStore";
+import type { CompressionModeKey, TempDirStats } from "../types";
 import { formatBytes } from "../utils/format";
 
 export default function SettingsPage() {
@@ -13,6 +14,8 @@ export default function SettingsPage() {
 
   const defaultOutputDir = useAppStore((s) => s.defaultOutputDir);
   const setDefaultOutputDir = useAppStore((s) => s.setDefaultOutputDir);
+  const defaultCompressionMode = useAppStore((s) => s.defaultCompressionMode);
+  const setDefaultCompressionMode = useAppStore((s) => s.setDefaultCompressionMode);
 
   const [tempStats, setTempStats] = useState<TempDirStats | null>(null);
   const [tempMessage, setTempMessage] = useState<string | null>(null);
@@ -86,6 +89,30 @@ export default function SettingsPage() {
 
           <div className="setting-row">
             <div>
+              <div className="setting-title">預設壓縮模式</div>
+              <div className="setting-desc">啟動程式時的預設 PDF 壓縮模式。</div>
+            </div>
+            <select
+              className="input-select"
+              value={defaultCompressionMode}
+              onChange={(e) => {
+                const next = e.target.value as CompressionModeKey;
+                setDefaultCompressionMode(next);
+                if (!useCompressStore.getState().activeBatchId) {
+                  useCompressStore.getState().setMode(next);
+                }
+              }}
+            >
+              <option value="structureOnly">結構最佳化</option>
+              <option value="light">輕度壓縮</option>
+              <option value="standard">標準壓縮</option>
+              <option value="strong">強力壓縮</option>
+              <option value="custom">自訂參數</option>
+            </select>
+          </div>
+
+          <div className="setting-row">
+            <div>
               <div className="setting-title">暫存檔清理</div>
               <div className="setting-desc">
                 {tempStats
@@ -106,7 +133,7 @@ export default function SettingsPage() {
 
         <section className="section">
           <div className="section-header">
-            <h2 className="section-title">外部 PDF 引擎狀態</h2>
+            <h2 className="section-title">PDF 引擎狀態</h2>
             <button
               className="btn btn-sm"
               disabled={loadingHealth}

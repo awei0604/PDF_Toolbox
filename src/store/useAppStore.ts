@@ -20,16 +20,16 @@ export function loadPersistedSettings(): PersistedSettings {
   try {
     const raw = localStorage.getItem(STORAGE_SETTINGS_KEY);
     if (!raw) {
-      return { defaultOutputDir: null, defaultCompressionMode: "structureOnly" };
+      return { defaultOutputDir: null, defaultCompressionMode: "standard" };
     }
     const parsed = JSON.parse(raw) as Partial<PersistedSettings>;
     return {
       defaultOutputDir:
         typeof parsed.defaultOutputDir === "string" ? parsed.defaultOutputDir : null,
-      defaultCompressionMode: parsed.defaultCompressionMode ?? "structureOnly",
+      defaultCompressionMode: parsed.defaultCompressionMode ?? "standard",
     };
   } catch {
-    return { defaultOutputDir: null, defaultCompressionMode: "structureOnly" };
+    return { defaultOutputDir: null, defaultCompressionMode: "standard" };
   }
 }
 

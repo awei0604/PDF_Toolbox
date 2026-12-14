@@ -38,12 +38,7 @@ export default function App() {
   const [isDragging, setIsDragging] = useState(false);
 
   useEffect(() => {
-    void refreshHealth().then((res) => {
-      if (res) {
-        const gsAvailable = res.engines.some((e) => e.id === "ghostscript" && e.available);
-        useCompressStore.getState().syncAvailableEngines(gsAvailable);
-      }
-    });
+    void refreshHealth();
   }, [refreshHealth]);
 
   useEffect(() => {

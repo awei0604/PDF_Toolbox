@@ -40,6 +40,8 @@ Licensed under the Apache License, Version 2.0.
 | `thiserror` | `2` | **MIT OR Apache-2.0** | 結構化錯誤型別 |
 | `tokio` | `1` | **MIT** | 非同步子程序管理與取消控制 |
 | `uuid` | `1` | **MIT OR Apache-2.0** | 批次任務與暫存檔唯一識別碼 |
+| `lopdf` | `0.34` | **MIT** | PDF 物件樹與內嵌圖片串流解析與寫入 |
+| `image` | `0.25` | **MIT OR Apache-2.0** | 內嵌圖片解碼、DPI 降採樣縮放與 JPEG 重編碼 |
 
 ## 4. 授權合規備忘
 

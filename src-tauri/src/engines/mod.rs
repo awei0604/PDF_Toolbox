@@ -1,4 +1,5 @@
 pub mod ghostscript;
+pub mod pdf_image;
 pub mod qpdf;
 
 use serde::Serialize;

@@ -20,7 +20,6 @@ interface CompressState {
   activeBatchId: string | null;
   batchError: string | null;
 
-  syncAvailableEngines: (gsAvailable: boolean) => void;
   addPdfPaths: (paths: string[]) => Promise<void>;
   removeFile: (id: string) => void;
   clearFiles: () => void;
@@ -45,11 +44,6 @@ export const useCompressStore = create<CompressState>((set, get) => ({
   outputDir: null,
   activeBatchId: null,
   batchError: null,
-
-  syncAvailableEngines: (gsAvailable) =>
-    set((state) =>
-      !gsAvailable && state.mode !== "structureOnly" ? { mode: "structureOnly" } : state,
-    ),
 
   addPdfPaths: async (paths) => {
     const pdfPaths = paths.filter((p) => p.toLowerCase().endsWith(".pdf"));
