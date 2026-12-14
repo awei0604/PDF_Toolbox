@@ -1542,6 +1542,7 @@ dependencies = [
  "byteorder-lite",
  "moxcms",
  "num-traits",
+ "png",
  "zune-core",
  "zune-jpeg",
 ]
@@ -2382,6 +2383,8 @@ dependencies = [
 name = "pdf-toolbox"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
+ "flate2",
  "image",
  "lopdf",
  "serde",

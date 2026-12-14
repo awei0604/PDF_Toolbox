@@ -5,6 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import UnsavedChangesModal from "./components/UnsavedChangesModal";
 import { useAppStore } from "./store/useAppStore";
 import { useCompressStore } from "./store/useCompressStore";
+import { useConvertStore } from "./store/useConvertStore";
 import { useMergeStore } from "./store/useMergeStore";
 import { usePageManageStore } from "./store/usePageManageStore";
 import { useSplitStore } from "./store/useSplitStore";
@@ -13,10 +14,13 @@ import CompressPage from "./pages/CompressPage";
 import MergePage from "./pages/MergePage";
 import SplitPage from "./pages/SplitPage";
 import PageManagePage from "./pages/PageManagePage";
+import ConvertPage from "./pages/ConvertPage";
 import SettingsPage from "./pages/SettingsPage";
 import type {
   BatchFinishedEvent,
   CompressionProgressEvent,
+  ImagesToPdfFinishedEvent,
+  ImagesToPdfProgressEvent,
   MergeFinishedEvent,
   PageComposeFinishedEvent,
   SplitFinishedEvent,
@@ -34,6 +38,9 @@ export default function App() {
   const activeSplitJobId = useSplitStore((s) => s.activeSplitJobId);
   const activePagesJobId = usePageManageStore((s) => s.activeJobId);
   const hasUnsavedPageEdits = usePageManageStore((s) => s.hasUnsavedChanges);
+  const convertBusy = useConvertStore(
+    (s) => s.isRunningLocal || s.activeRustJobId !== null,
+  );
 
   const [isDragging, setIsDragging] = useState(false);
 
@@ -48,6 +55,8 @@ export default function App() {
     let unlistenSplitProgress: (() => void) | undefined;
     let unlistenSplitFinished: (() => void) | undefined;
     let unlistenPageComposeFinished: (() => void) | undefined;
+    let unlistenConvertProgress: (() => void) | undefined;
+    let unlistenConvertFinished: (() => void) | undefined;
     let unlistenDragDrop: (() => void) | undefined;
     let unlistenCloseRequested: (() => void) | undefined;
 
@@ -97,6 +106,16 @@ export default function App() {
         (event) => usePageManageStore.getState().handleSaveFinished(event.payload),
       );
 
+      unlistenConvertProgress = await listen<ImagesToPdfProgressEvent>(
+        "convert-images-progress",
+        (event) => useConvertStore.getState().handleImagesProgress(event.payload),
+      );
+
+      unlistenConvertFinished = await listen<ImagesToPdfFinishedEvent>(
+        "convert-images-finished",
+        (event) => useConvertStore.getState().handleImagesFinished(event.payload),
+      );
+
       unlistenDragDrop = await getCurrentWebview().onDragDropEvent((event) => {
         if (event.payload.type === "over" || event.payload.type === "enter") {
           setIsDragging(true);
@@ -127,14 +146,39 @@ export default function App() {
                 void pmState.prepareInsertPdf(droppedPaths[0]);
               }
             }
-          } else {
-            const compressState = useCompressStore.getState();
-            if (!compressState.activeBatchId) {
-              void compressState.addPdfPaths(droppedPaths).then(() => {
-                if (useAppStore.getState().page === "home") {
-                  setPage("compress");
+          } else if (currentPage === "convert") {
+            const cvState = useConvertStore.getState();
+            if (!cvState.isRunningLocal && !cvState.activeRustJobId) {
+              const hasImages = droppedPaths.some((p) => /\.(png|jpe?g)$/i.test(p));
+              if (cvState.tab === "imagesToPdf" || (hasImages && !droppedPaths[0].toLowerCase().endsWith(".pdf"))) {
+                if (cvState.tab !== "imagesToPdf") {
+                  cvState.setTab("imagesToPdf");
                 }
-              });
+                void cvState.addImagePaths(droppedPaths);
+              } else {
+                void cvState.openPdfSource(droppedPaths[0]);
+              }
+            }
+          } else {
+            // Home or Compress: if images are dropped on Home, route straight to PNG/JPG -> PDF!
+            const allImages = droppedPaths.every((p) => /\.(png|jpe?g)$/i.test(p));
+            if (currentPage === "home" && allImages) {
+              const cvState = useConvertStore.getState();
+              if (!cvState.isRunningLocal && !cvState.activeRustJobId) {
+                cvState.setTab("imagesToPdf");
+                void cvState.addImagePaths(droppedPaths).then(() => {
+                  setPage("convert");
+                });
+              }
+            } else {
+              const compressState = useCompressStore.getState();
+              if (!compressState.activeBatchId) {
+                void compressState.addPdfPaths(droppedPaths).then(() => {
+                  if (useAppStore.getState().page === "home") {
+                    setPage("compress");
+                  }
+                });
+              }
             }
           }
         }
@@ -150,6 +194,8 @@ export default function App() {
       unlistenSplitProgress?.();
       unlistenSplitFinished?.();
       unlistenPageComposeFinished?.();
+      unlistenConvertProgress?.();
+      unlistenConvertFinished?.();
       unlistenDragDrop?.();
       unlistenCloseRequested?.();
     };
@@ -209,14 +255,18 @@ export default function App() {
               <span className="nav-tag">未儲存</span>
             ) : null}
           </button>
+          <button
+            type="button"
+            className={`nav-item ${page === "convert" ? "active" : ""}`}
+            onClick={() => setPage("convert")}
+          >
+            <span>PDF 轉換</span>
+            {convertBusy && <span className="nav-tag">處理中</span>}
+          </button>
         </nav>
 
         <div className="nav-group" aria-label="規劃中功能">
           <div className="nav-section-label">後續版本</div>
-          <button type="button" className="nav-item" disabled>
-            <span>PDF 轉換</span>
-            <span className="nav-tag">尚未提供</span>
-          </button>
           <button type="button" className="nav-item" disabled>
             <span>PDF 安全</span>
             <span className="nav-tag">尚未提供</span>
@@ -240,6 +290,7 @@ export default function App() {
         {page === "merge" && <MergePage isDragging={isDragging} />}
         {page === "split" && <SplitPage isDragging={isDragging} />}
         {page === "pages" && <PageManagePage isDragging={isDragging} />}
+        {page === "convert" && <ConvertPage isDragging={isDragging} />}
         {page === "settings" && <SettingsPage />}
       </main>
       <UnsavedChangesModal />

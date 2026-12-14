@@ -79,6 +79,10 @@ export default function HomePage({ isDragging }: HomePageProps) {
               <div className="mode-option-title">頁面管理</div>
               <div className="mode-option-desc">檢視縮圖與預覽，調整順序、旋轉、增刪或插入頁面。</div>
             </button>
+            <button className="mode-option" onClick={() => setPage("convert")}>
+              <div className="mode-option-title">PDF 轉換</div>
+              <div className="mode-option-desc">PDF 與 PNG / JPG 圖片互轉，或擷取內嵌純文字。</div>
+            </button>
           </div>
         </section>
 

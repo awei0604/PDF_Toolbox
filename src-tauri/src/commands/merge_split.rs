@@ -268,6 +268,7 @@ pub async fn start_split_job(
     Ok(job_id)
 }
 
+#[derive(Debug)]
 pub(crate) enum JobFailure {
     Cancelled,
     Error(String),

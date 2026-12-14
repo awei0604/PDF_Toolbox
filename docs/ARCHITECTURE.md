@@ -33,9 +33,9 @@ PDF Toolbox 為一款本機優先（Local-First）的 Windows 10 / 11 x64 桌面
 | 桌面容器 | Tauri 2 | Windows 視窗管理、本機 IPC、WebView2 整合與打包 |
 | 後端核心 | Rust (`tokio`, `thiserror`, `serde`) | 檔案安全、背景任務執行、外部程序啟動與取消控制 |
 | 前端介面 | React + TypeScript + Vite | 使用者介面、設計系統與本機狀態管理 |
-| 預覽引擎 | PDF.js (`pdfjs-dist`) | 頁面渲染、縮圖產生與支援範圍內之文字擷取（不負責寫入編輯） |
+| 預覽引擎 | PDF.js (`pdfjs-dist`) | 頁面渲染、`PDF → PNG / JPG` 逐頁 Canvas 匯出、`PDF → TXT` 內嵌文字層擷取（不負責寫入編輯） |
 | 結構引擎 | qpdf (`qpdf.exe` 12.4.3) | PDF 結構檢查、無損結構最佳化、合併、分割、頁面操作與加密 |
-| 內建圖片引擎 | `NativePdfImageAdapter` (`lopdf` + `image`) | 解析頁面實際渲染尺寸（CTM `cm`/`Do`）、內嵌圖片 DPI 降採樣與 JPEG 重編碼，保留文字與向量圖 |
+| 內建圖片引擎 | `NativePdfImageAdapter` & `convert` (`lopdf` + `image` + `flate2`) | 內嵌圖片 CTM 解析與 DPI 降採樣壓縮，以及 `PNG / JPG → PDF`（支援 A4 自動直橫向／固定方向／依原圖尺寸、透明通道白底合成與無損 FlateDecode / DCTDecode 封裝） |
 | 外部重製引擎 | Ghostscript（可選） | 若使用者本機已安裝則可作為替代圖片重製引擎；因 AGPL 授權不納入發行包 |
 
 ## 3. Engine Adapter 設計原則
@@ -53,7 +53,7 @@ PDF Toolbox 為一款本機優先（Local-First）的 Windows 10 / 11 x64 桌面
 
 - **模組化狀態管理 (`src/store/`)**：
   - `useAppStore`：導覽狀態、引擎健康檢查、持久化偏好設定與本機最近任務紀錄。
-  - `useCompressStore`、`useMergeStore`、`useSplitStore`、`usePageManageStore`：各功能獨立工作區狀態，避免單一全域 Store 膨脹。
+  - `useCompressStore`、`useMergeStore`、`useSplitStore`、`usePageManageStore`、`useConvertStore`：各功能獨立工作區狀態，避免單一全域 Store 膨脹。
 - **無競態任務識別**：前端啟動背景任務前先行產生 `jobId`／`batchId` 並寫入執行狀態，再傳遞予 Rust `TaskRegistry` 註冊，確保極速完成的背景事件不會早於 `invoke` 回傳而被漏接；所有背景任務統一由 `cancel_task` 取消。
 - **本機大型 PDF 分段預覽協定 (`pdfpreview://`)**：
   - 僅經使用者選取並由 `PreviewRegistry` 授權之白名單 UUID 可透過 `pdfpreview` 自訂協定讀取，杜絕任意路徑存取。

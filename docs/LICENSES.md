@@ -41,7 +41,9 @@ Licensed under the Apache License, Version 2.0.
 | `tokio` | `1` | **MIT** | 非同步子程序管理與取消控制 |
 | `uuid` | `1` | **MIT OR Apache-2.0** | 批次任務與暫存檔唯一識別碼 |
 | `lopdf` | `0.34` | **MIT** | PDF 物件樹與內嵌圖片串流解析與寫入 |
-| `image` | `0.25` | **MIT OR Apache-2.0** | 內嵌圖片解碼、DPI 降採樣縮放與 JPEG 重編碼 |
+| `image` | `0.25` | **MIT OR Apache-2.0** | PNG / JPEG 解碼、DPI 降採樣縮放與圖片轉 PDF |
+| `flate2` | `1.1` | **MIT OR Apache-2.0** | PNG 轉 PDF 無損 Flate 串流壓縮 |
+| `base64` | `0.23` | **MIT OR Apache-2.0** | 頁面渲染圖片 IPC 二進位傳輸解碼 |
 
 ## 4. 授權合規備忘
 

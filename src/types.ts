@@ -1,4 +1,11 @@
-export type NavPage = "home" | "compress" | "merge" | "split" | "pages" | "settings";
+export type NavPage =
+  | "home"
+  | "compress"
+  | "merge"
+  | "split"
+  | "pages"
+  | "convert"
+  | "settings";
 
 export interface EngineStatus {
   id: string;
@@ -184,11 +191,53 @@ export interface PageComposeResultSummary {
   sizeBytes: number;
 }
 
+/* Format Conversion (Phase 4) */
+export type ConvertTabKey = "pdfToImages" | "imagesToPdf" | "pdfToTxt";
+export type ImageOutputFormat = "png" | "jpg";
+export type ImagePdfPageLayout = "a4Auto" | "a4Portrait" | "a4Landscape" | "fitImage";
+
+export interface ImageFileMeta {
+  path: string;
+  name: string;
+  sizeBytes: number;
+  widthPx: number | null;
+  heightPx: number | null;
+  format: string | null;
+  error: string | null;
+}
+
+export interface ConvertImageItem extends ImageFileMeta {
+  id: string;
+}
+
+export interface SavedConvertFile {
+  fileName: string;
+  outputPath: string;
+  sizeBytes: number;
+  widthPx: number | null;
+  heightPx: number | null;
+}
+
+export interface ImagesToPdfProgressEvent {
+  jobId: string;
+  completed: number;
+  total: number;
+}
+
+export interface ImagesToPdfFinishedEvent {
+  jobId: string;
+  status: "success" | "error" | "cancelled";
+  outputPath: string | null;
+  pageCount: number | null;
+  sizeBytes: number | null;
+  error: string | null;
+}
+
 /* Recent History */
 export interface RecentTaskRecord {
   id: string;
   timestamp: string;
-  tool: "compress" | "merge" | "split" | "pages";
+  tool: "compress" | "merge" | "split" | "pages" | "convert";
   fileName: string;
   originalBytes?: number;
   outputBytes?: number;

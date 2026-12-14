@@ -20,8 +20,14 @@ pub fn app_temp_dir() -> Result<PathBuf, String> {
 
 /// Generates a unique temp PDF path inside the app-managed temp folder.
 pub fn create_temp_pdf_path(job_id: &str) -> Result<PathBuf, String> {
+    create_temp_file_with_ext(job_id, "pdf")
+}
+
+/// Generates a unique temp path with the given file extension inside the app-managed temp folder.
+pub fn create_temp_file_with_ext(job_id: &str, ext: &str) -> Result<PathBuf, String> {
     let dir = app_temp_dir()?;
-    Ok(dir.join(format!("tmp_{job_id}.pdf")))
+    let clean_ext = ext.trim_start_matches('.');
+    Ok(dir.join(format!("tmp_{job_id}.{clean_ext}")))
 }
 
 /// Resolves a destination path that never overwrites `input` or any existing file.
@@ -78,6 +84,91 @@ pub fn resolve_safe_output_path(
         }
         if candidate == input {
             continue;
+        }
+        return Ok(candidate);
+    }
+
+    Err("無法在目標資料夾建立不重複的輸出檔名。".to_string())
+}
+
+/// Resolves a destination path with an arbitrary extension (`png`, `jpg`, `txt`, `pdf`)
+/// that never overwrites `source_file` or any existing file.
+pub fn resolve_safe_output_with_ext(
+    source_file: &Path,
+    output_dir: Option<&Path>,
+    suffix: &str,
+    desired_name: Option<&str>,
+    ext: &str,
+) -> Result<PathBuf, String> {
+    if !source_file.is_file() {
+        return Err("來源檔案不存在或無法存取。".to_string());
+    }
+
+    let target_dir = match output_dir {
+        Some(dir) => {
+            if !dir.exists() {
+                return Err("指定的輸出資料夾不存在，請重新選擇。".to_string());
+            }
+            if !dir.is_dir() {
+                return Err("指定的輸出位置不是有效的資料夾。".to_string());
+            }
+            dir.to_path_buf()
+        }
+        None => source_file
+            .parent()
+            .ok_or_else(|| "無法判斷來源檔案所在資料夾。".to_string())?
+            .to_path_buf(),
+    };
+
+    let clean_ext = ext.trim_start_matches('.').to_lowercase();
+    let dot_ext = format!(".{clean_ext}");
+    let upper_dot_ext = dot_ext.to_uppercase();
+
+    let base_stem = match desired_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let stripped = raw
+                .strip_suffix(&dot_ext)
+                .or_else(|| raw.strip_suffix(&upper_dot_ext))
+                .unwrap_or(raw)
+                .trim();
+            if stripped.is_empty()
+                || stripped == "."
+                || stripped == ".."
+                || stripped.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+            {
+                return Err("輸出檔名包含不合法的字元，請重新輸入。".to_string());
+            }
+            format!("{stripped}{suffix}")
+        }
+        None => {
+            let stem = source_file
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("output");
+            format!("{stem}{suffix}")
+        }
+    };
+
+    let canonical_src = fs::canonicalize(source_file).ok();
+
+    for index in 0u32..10_000 {
+        let candidate_name = if index == 0 {
+            format!("{base_stem}.{clean_ext}")
+        } else {
+            format!("{base_stem} ({}).{clean_ext}", index + 1)
+        };
+        let candidate = target_dir.join(candidate_name);
+
+        if candidate.exists() || candidate == source_file {
+            continue;
+        }
+        if let Some(ref src) = canonical_src {
+            if let Ok(dst) = fs::canonicalize(&candidate) {
+                if &dst == src {
+                    continue;
+                }
+            }
         }
         return Ok(candidate);
     }
