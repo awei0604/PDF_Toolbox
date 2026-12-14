@@ -1,0 +1,349 @@
+import { useState } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
+import { invoke } from "@tauri-apps/api/core";
+import UploadDropzone from "../components/UploadDropzone";
+import { useAppStore } from "../store/useAppStore";
+import type { CompressionModeKey, FileJobStatus } from "../types";
+import { formatBytes, formatSavedSummary } from "../utils/format";
+
+interface CompressPageProps {
+  isDragging: boolean;
+}
+
+const STATUS_LABEL: Record<FileJobStatus, string> = {
+  ready: "待處理",
+  invalid: "無法處理",
+  processing: "處理中",
+  success: "完成",
+  error: "失敗",
+  cancelled: "已取消",
+};
+
+function badgeClass(status: FileJobStatus): string {
+  switch (status) {
+    case "processing":
+      return "badge-active";
+    case "success":
+      return "badge-ok";
+    case "error":
+    case "invalid":
+      return "badge-err";
+    case "cancelled":
+      return "badge-warn";
+    default:
+      return "badge-neutral";
+  }
+}
+
+export default function CompressPage({ isDragging }: CompressPageProps) {
+  const health = useAppStore((s) => s.health);
+  const files = useAppStore((s) => s.files);
+  const inspectingFiles = useAppStore((s) => s.inspectingFiles);
+  const mode = useAppStore((s) => s.mode);
+  const customDpi = useAppStore((s) => s.customDpi);
+  const customJpegQuality = useAppStore((s) => s.customJpegQuality);
+  const outputDir = useAppStore((s) => s.outputDir);
+  const activeBatchId = useAppStore((s) => s.activeBatchId);
+  const batchError = useAppStore((s) => s.batchError);
+
+  const addPdfPaths = useAppStore((s) => s.addPdfPaths);
+  const removeFile = useAppStore((s) => s.removeFile);
+  const clearFiles = useAppStore((s) => s.clearFiles);
+  const setMode = useAppStore((s) => s.setMode);
+  const setCustomDpi = useAppStore((s) => s.setCustomDpi);
+  const setCustomJpegQuality = useAppStore((s) => s.setCustomJpegQuality);
+  const setOutputDir = useAppStore((s) => s.setOutputDir);
+  const startCompression = useAppStore((s) => s.startCompression);
+  const cancelCompression = useAppStore((s) => s.cancelCompression);
+
+  const [revealError, setRevealError] = useState<string | null>(null);
+
+  const isRunning = activeBatchId !== null;
+  const gsAvailable =
+    health?.engines.some((e) => e.id === "ghostscript" && e.available) ?? false;
+  const runnableCount = files.filter((f) => f.status !== "invalid").length;
+
+  async function handleSelectFiles() {
+    const selected = await open({
+      multiple: true,
+      filters: [{ name: "PDF 文件", extensions: ["pdf"] }],
+    });
+    if (!selected) return;
+    const paths = Array.isArray(selected) ? selected : [selected];
+    await addPdfPaths(paths);
+  }
+
+  async function handleSelectOutputDir() {
+    const selected = await open({
+      directory: true,
+      multiple: false,
+    });
+    if (typeof selected === "string") {
+      setOutputDir(selected);
+    }
+  }
+
+  async function handleReveal(path: string) {
+    setRevealError(null);
+    try {
+      await invoke("reveal_in_explorer", { path });
+    } catch (err) {
+      setRevealError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  const modeOptions: Array<{
+    key: CompressionModeKey;
+    title: string;
+    desc: string;
+    requiresGs: boolean;
+  }> = [
+    {
+      key: "structureOnly",
+      title: "結構最佳化",
+      desc: "由 qpdf 重新壓縮物件串流，不降低圖片畫質。",
+      requiresGs: false,
+    },
+    {
+      key: "light",
+      title: "輕度壓縮",
+      desc: "150 DPI · 品質 85，優先保留圖片細節。",
+      requiresGs: true,
+    },
+    {
+      key: "standard",
+      title: "標準壓縮",
+      desc: "120 DPI · 品質 75，兼顧容量與可讀性。",
+      requiresGs: true,
+    },
+    {
+      key: "strong",
+      title: "強力壓縮",
+      desc: "72 DPI · 品質 55，大幅縮小但可能影響畫質。",
+      requiresGs: true,
+    },
+    {
+      key: "custom",
+      title: "自訂參數",
+      desc: "自行設定圖片 DPI 與 JPEG 品質。",
+      requiresGs: true,
+    },
+  ];
+
+  return (
+    <>
+      <header className="page-header">
+        <div>
+          <h1 className="page-title">PDF 壓縮</h1>
+          <p className="page-desc">選擇 PDF，設定壓縮方式與輸出位置後開始處理。</p>
+        </div>
+        {files.length > 0 && (
+          <div className="btn-group">
+            <button
+              className="btn"
+              onClick={() => void handleSelectFiles()}
+              disabled={isRunning || inspectingFiles}
+            >
+              {inspectingFiles ? "讀取中..." : "加入檔案"}
+            </button>
+            <button className="btn" onClick={clearFiles} disabled={isRunning}>
+              清除清單
+            </button>
+          </div>
+        )}
+      </header>
+
+      <div className="page-body">
+        {files.length === 0 ? (
+          <section className="section section-grow">
+            <UploadDropzone
+              title="點擊或拖放 PDF 檔案至此"
+              hint="支援單一或多個 PDF 檔案"
+              isDragging={isDragging}
+              loading={inspectingFiles}
+              onSelect={() => void handleSelectFiles()}
+            />
+          </section>
+        ) : (
+          <section className="section">
+            <div className="section-header">
+              <h2 className="section-title">
+                文件清單 · 共 {files.length} 份，可處理 {runnableCount} 份
+              </h2>
+              {isDragging && <span className="badge badge-active">放開即可加入 PDF</span>}
+            </div>
+            <div className="file-list">
+              {files.map((item) => (
+                <div key={item.id} className="file-row">
+                  <div className="file-info">
+                    <div className="file-name" title={item.name}>
+                      {item.name}
+                    </div>
+                    <div className="file-sub" title={item.outputPath ?? item.path}>
+                      {formatBytes(item.sizeBytes)}
+                      {item.pageCount !== null ? ` · ${item.pageCount} 頁` : ""}
+                      {item.stage ? ` · ${item.stage}` : ""}
+                    </div>
+                    {item.error && <div className="file-error">{item.error}</div>}
+                    {item.outputPath && (
+                      <div className="file-sub" title={item.outputPath}>
+                        輸出：{item.outputPath}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="file-metrics">
+                    {item.outputBytes !== null ? (
+                      <>
+                        <div>輸出 {formatBytes(item.outputBytes)}</div>
+                        <div>
+                          {formatSavedSummary(item.savedBytes, item.savedPercent, item.reduced)}
+                        </div>
+                      </>
+                    ) : (
+                      <span>{formatBytes(item.sizeBytes)}</span>
+                    )}
+                  </div>
+
+                  <span className={`badge ${badgeClass(item.status)}`}>
+                    {STATUS_LABEL[item.status]}
+                  </span>
+
+                  <div className="btn-group">
+                    {item.outputPath && (
+                      <button
+                        className="btn btn-sm"
+                        onClick={() => void handleReveal(item.outputPath!)}
+                      >
+                        開啟資料夾
+                      </button>
+                    )}
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => removeFile(item.id)}
+                      disabled={isRunning}
+                    >
+                      移除
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+
+        <section className="section">
+          <div className="section-header">
+            <h2 className="section-title">壓縮模式</h2>
+          </div>
+
+          {!gsAvailable && (
+            <div className="notice notice-info">
+              目前僅啟用「結構最佳化」。其餘圖片降採樣模式需系統另行安裝 Ghostscript。
+            </div>
+          )}
+
+          <div className="mode-grid">
+            {modeOptions.map((opt) => {
+              const disabled = isRunning || (opt.requiresGs && !gsAvailable);
+              return (
+                <button
+                  key={opt.key}
+                  type="button"
+                  className={`mode-option ${mode === opt.key ? "selected" : ""}`}
+                  disabled={disabled}
+                  onClick={() => setMode(opt.key)}
+                >
+                  <div className="mode-option-title">{opt.title}</div>
+                  <div className="mode-option-desc">{opt.desc}</div>
+                </button>
+              );
+            })}
+          </div>
+
+          {mode === "custom" && gsAvailable && (
+            <div className="inline-fields">
+              <label className="field-label">
+                圖片解析度 DPI
+                <input
+                  type="number"
+                  className="input-number"
+                  min={50}
+                  max={300}
+                  value={customDpi}
+                  disabled={isRunning}
+                  onChange={(e) => setCustomDpi(Number(e.target.value) || 120)}
+                />
+              </label>
+              <label className="field-label">
+                JPEG 品質 30–95
+                <input
+                  type="number"
+                  className="input-number"
+                  min={30}
+                  max={95}
+                  value={customJpegQuality}
+                  disabled={isRunning}
+                  onChange={(e) => setCustomJpegQuality(Number(e.target.value) || 75)}
+                />
+              </label>
+            </div>
+          )}
+        </section>
+
+        <section className="section">
+          <div className="section-header">
+            <h2 className="section-title">輸出位置</h2>
+          </div>
+          <div className="path-bar">
+            <span className="path-text" title={outputDir ?? "與來源檔案相同資料夾"}>
+              {outputDir ?? "與來源檔案相同資料夾"}
+            </span>
+            <div className="btn-group">
+              <button
+                className="btn btn-sm"
+                onClick={() => void handleSelectOutputDir()}
+                disabled={isRunning}
+              >
+                變更資料夾
+              </button>
+              {outputDir && (
+                <button
+                  className="btn btn-sm"
+                  onClick={() => setOutputDir(null)}
+                  disabled={isRunning}
+                >
+                  恢復預設
+                </button>
+              )}
+            </div>
+          </div>
+        </section>
+
+        {batchError && <div className="notice notice-err">{batchError}</div>}
+        {revealError && <div className="notice notice-err">{revealError}</div>}
+
+        <div className="action-bar">
+          <span className="meta-text">
+            {isRunning ? "正在處理中" : `共 ${runnableCount} 份可處理`}
+          </span>
+          <div className="btn-group">
+            {isRunning ? (
+              <button className="btn btn-danger" onClick={() => void cancelCompression()}>
+                取消處理
+              </button>
+            ) : (
+              <button
+                className="btn btn-primary"
+                disabled={runnableCount === 0}
+                onClick={() => void startCompression()}
+              >
+                開始壓縮
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </>
+  );
+}
