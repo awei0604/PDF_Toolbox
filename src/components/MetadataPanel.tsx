@@ -1,4 +1,5 @@
-import { useState, type KeyboardEvent, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
+import CustomSelect from "./CustomSelect";
 import { useSecurityStore } from "../store/useSecurityStore";
 import type { PdfInfoResult, PermissionsInfo } from "../types";
 import { describePageSize, formatBytes } from "../utils/format";
@@ -27,42 +28,37 @@ function allowed(value: boolean): string {
 }
 
 function ReadOnlyRow({ label, value }: { label: string; value: string | null | undefined }) {
+  const display = value && value.length > 0 ? value : "—";
   return (
-    <div className="setting-row">
-      <div className="setting-title">{label}</div>
-      <div className="info-value">{value && value.length > 0 ? value : "—"}</div>
+    <div className="info-item">
+      <div className="setting-row info-row">
+        <div className="setting-title">{label}</div>
+        <div className="info-inline-cell">
+          <div className="info-inline-box info-inline-readonly" title={display}>
+            <span className="info-readonly-text">{display}</span>
+          </div>
+        </div>
+      </div>
     </div>
   );
 }
 
-interface EditRowProps {
-  label: string;
-  display: string;
-  dirty: boolean;
-  open: boolean;
-  onToggle: () => void;
+function InlineRow({
+  label,
+  error,
+  children,
+}: {
+  label: ReactNode;
   error?: string | null;
   children: ReactNode;
-}
-
-/** One list row: label on the left, clickable value on the right, editor expanding underneath. */
-function EditRow({ label, display, dirty, open, onToggle, error, children }: EditRowProps) {
+}) {
   return (
     <div className="info-item">
-      <div className="setting-row">
+      <div className="setting-row info-row">
         <div className="setting-title">{label}</div>
-        <button
-          type="button"
-          className={`info-value info-value-editable${dirty ? " is-dirty" : ""}${error ? " has-error" : ""}`}
-          aria-expanded={open}
-          title="點擊以編輯"
-          onClick={onToggle}
-        >
-          {display.length > 0 ? display : "—"}
-        </button>
+        <div className="info-inline-cell">{children}</div>
       </div>
-      {open && <div className="info-editor">{children}</div>}
-      {!open && error && <div className="info-editor-error">{error}</div>}
+      {error && <div className="info-editor-error">{error}</div>}
     </div>
   );
 }
@@ -93,7 +89,6 @@ export default function MetadataPanel({ info, locked }: MetadataPanelProps) {
   const resetDraft = useSecurityStore((s) => s.resetDraft);
   const saveMetadata = useSecurityStore((s) => s.saveMetadata);
 
-  const [openKey, setOpenKey] = useState<string | null>(null);
   const [keywordInput, setKeywordInput] = useState("");
 
   const enc = info.encryption;
@@ -128,131 +123,136 @@ export default function MetadataPanel({ info, locked }: MetadataPanelProps) {
   const errors = validateDraft(draft, meta.reservedKeys);
   const invalid = hasDraftErrors(errors);
   const canSave = hasUnsavedChanges && !invalid && !saving && !locked;
-  const toggle = (key: string) => setOpenKey((cur) => (cur === key ? null : key));
-  const closeOnEnter = (e: KeyboardEvent) => {
-    if (e.key === "Enter" || e.key === "Escape") {
-      e.preventDefault();
-      setOpenKey(null);
-    }
-  };
+
+  const pageSizesText =
+    info.pageSizes.length === 0
+      ? "—"
+      : info.pageSizes
+          .map(
+            (size) =>
+              `${describePageSize(size.widthPt, size.heightPt)}${info.pageSizes.length > 1 ? ` (${size.count} 頁)` : ""}`,
+          )
+          .join("；");
 
   const textRow = (
-    key: string,
     label: string,
     field: "title" | "author" | "subject" | "creator" | "producer" | "copyright",
-    placeholder?: string,
-  ) => (
-    <EditRow
-      label={label}
-      display={draft[field]}
-      dirty={draft[field] !== baseline[field]}
-      open={openKey === key}
-      onToggle={() => toggle(key)}
-    >
-      <input
-        type="text"
-        className="input-text"
-        autoFocus
-        value={draft[field]}
-        placeholder={placeholder}
-        disabled={saving}
-        onChange={(e) => patchDraft({ [field]: e.target.value })}
-        onKeyDown={closeOnEnter}
-      />
-    </EditRow>
-  );
+    placeholder = "—",
+  ) => {
+    const dirty = draft[field] !== baseline[field];
+    return (
+      <InlineRow label={label}>
+        <div className={`info-inline-box${dirty ? " is-dirty" : ""}`} title={draft[field] || undefined}>
+          <input
+            type="text"
+            className="info-inline-input"
+            value={draft[field]}
+            placeholder={placeholder}
+            disabled={saving}
+            aria-label={label}
+            title={draft[field] || undefined}
+            onChange={(e) => patchDraft({ [field]: e.target.value })}
+          />
+        </div>
+      </InlineRow>
+    );
+  };
 
   const selectRow = (
-    key: string,
     label: string,
     field: "pageLayout" | "zoom" | "pageMode" | "direction",
     labels: Record<string, string>,
     order: string[],
   ) => {
-    const options = baseline[field] === "custom" ? [...order, "custom"] : order;
+    const keys = baseline[field] === "custom" ? [...order, "custom"] : order;
+    const options = keys.map((k) => ({ value: k, label: labels[k] ?? k }));
+    const dirty = draft[field] !== baseline[field];
     return (
-      <EditRow
-        label={label}
-        display={labels[draft[field]] ?? draft[field]}
-        dirty={draft[field] !== baseline[field]}
-        open={openKey === key}
-        onToggle={() => toggle(key)}
-      >
-        <select
-          className="input-select"
-          autoFocus
+      <InlineRow label={label}>
+        <CustomSelect
           value={draft[field]}
+          options={options}
           disabled={saving}
-          onChange={(e) => patchDraft({ [field]: e.target.value })}
-          onKeyDown={closeOnEnter}
-        >
-          {options.map((o) => (
-            <option key={o} value={o}>
-              {labels[o]}
-            </option>
-          ))}
-        </select>
-      </EditRow>
+          dirty={dirty}
+          ariaLabel={label}
+          onChange={(next) => patchDraft({ [field]: next })}
+        />
+      </InlineRow>
     );
   };
 
   const dateRow = (kind: "creation" | "mod") => {
     const isCreation = kind === "creation";
+    const label = isCreation ? "建立日期" : "修改日期";
     const mode = isCreation ? draft.creationMode : draft.modMode;
     const local = isCreation ? draft.creationLocal : draft.modLocal;
-    const tz = isCreation ? draft.creationTz : draft.modTz;
     const dirty = isCreation
       ? draft.creationMode !== baseline.creationMode || draft.creationLocal !== baseline.creationLocal
       : draft.modMode !== baseline.modMode || draft.modLocal !== baseline.modLocal;
     const patch = (m: DateMode, l: string) =>
-      patchDraft(isCreation ? { creationMode: m as "keep" | "custom", creationLocal: l } : { modMode: m, modLocal: l });
+      patchDraft(
+        isCreation
+          ? { creationMode: m as "keep" | "custom", creationLocal: l }
+          : { modMode: m, modLocal: l },
+      );
     const original = isCreation ? meta.creationDate : meta.modDate;
-    const shown =
-      mode === "keep"
-        ? describeDate("custom", original?.local ?? "", original?.tz ?? "")
-        : describeDate(mode, local, tz);
+    const originalText = describeDate("custom", original?.local ?? "", original?.tz ?? "");
+    const fieldError = isCreation ? errors.creationDate : errors.modDate;
+    const modeOptions = isCreation
+      ? [
+          { value: "keep", label: "保留原值" },
+          { value: "custom", label: "自訂" },
+        ]
+      : [
+          { value: "keep", label: "保留原值" },
+          { value: "auto", label: "自動更新" },
+          { value: "custom", label: "自訂" },
+        ];
+
     return (
-      <EditRow
-        label={isCreation ? "建立日期" : "修改日期"}
-        display={shown}
-        dirty={dirty}
-        open={openKey === kind}
-        onToggle={() => toggle(kind)}
-        error={isCreation ? errors.creationDate : errors.modDate}
-      >
-        <div className="info-editor-fields">
-          <select
-            className="input-select"
+      <InlineRow label={label} error={fieldError}>
+        <div
+          className={`info-inline-box info-inline-box-date${dirty ? " is-dirty" : ""}${fieldError ? " has-error" : ""}`}
+        >
+          {mode === "keep" && (
+            <span className="info-inline-date-text" title={originalText || "—"}>
+              {originalText || "—"}
+            </span>
+          )}
+          {mode === "auto" && (
+            <span className="info-inline-date-text" title="儲存時自動更新為現在">
+              儲存時自動更新
+            </span>
+          )}
+          {mode === "custom" && (
+            <input
+              type="datetime-local"
+              step={1}
+              className="info-inline-date-input"
+              value={local}
+              disabled={saving}
+              aria-label={`${label}時間`}
+              onChange={(e) => patch("custom", e.target.value)}
+            />
+          )}
+          <CustomSelect
+            compact
             value={mode}
+            options={modeOptions}
             disabled={saving}
-            onChange={(e) => {
-              const next = e.target.value as DateMode;
+            dirty={dirty}
+            ariaLabel={`${label}模式`}
+            onChange={(nextVal) => {
+              const next = nextVal as DateMode;
               const seed =
                 next === "custom"
                   ? local || original?.local || nowDateValue().local
                   : (original?.local ?? "");
               patch(next, seed);
             }}
-          >
-            <option value="keep">保留原值</option>
-            {!isCreation && <option value="auto">儲存時自動更新為現在</option>}
-            <option value="custom">自訂日期時間</option>
-          </select>
-          {mode === "custom" && (
-            <input
-              type="datetime-local"
-              step={1}
-              className="input-text input-date"
-              value={local}
-              disabled={saving}
-              onChange={(e) => patch("custom", e.target.value)}
-            />
-          )}
+          />
         </div>
-        {(isCreation ? errors.creationDate : errors.modDate) && (
-          <div className="info-editor-error">{isCreation ? errors.creationDate : errors.modDate}</div>
-        )}
-      </EditRow>
+      </InlineRow>
     );
   };
 
@@ -268,7 +268,7 @@ export default function MetadataPanel({ info, locked }: MetadataPanelProps) {
     <section className="section">
       <div className="section-header">
         <h2 className="section-title">文件資訊</h2>
-        <span className="meta-text">點擊右側數值即可編輯</span>
+        <span className="meta-text">點擊右側可編輯欄位即可原地修改</span>
       </div>
 
       <div className="info-list">
@@ -276,23 +276,7 @@ export default function MetadataPanel({ info, locked }: MetadataPanelProps) {
         <ReadOnlyRow label="檔案名稱" value={info.fileName} />
         <ReadOnlyRow label="檔案大小" value={formatBytes(info.sizeBytes)} />
         <ReadOnlyRow label="頁數" value={info.pageCount !== null ? `${info.pageCount} 頁` : null} />
-        <div className="setting-row">
-          <div className="setting-title">頁面尺寸</div>
-          <div className="info-value">
-            {info.pageSizes.length === 0 ? (
-              "—"
-            ) : (
-              <ul className="info-sublist">
-                {info.pageSizes.map((size) => (
-                  <li key={`${size.widthPt}x${size.heightPt}`}>
-                    {describePageSize(size.widthPt, size.heightPt)}
-                    {info.pageSizes.length > 1 ? ` · ${size.count} 頁` : ""}
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        </div>
+        <ReadOnlyRow label="頁面尺寸" value={pageSizesText} />
         <ReadOnlyRow label="PDF 版本" value={info.pdfVersion} />
         <ReadOnlyRow label="加密狀態" value={encryptionText} />
         {enc?.encrypted && enc.permissions && (
@@ -309,20 +293,14 @@ export default function MetadataPanel({ info, locked }: MetadataPanelProps) {
         )}
 
         <GroupTitle>基本描述</GroupTitle>
-        {textRow("title", "標題", "title")}
-        {textRow("author", "作者", "author")}
-        {textRow("subject", "主旨", "subject")}
-        <EditRow
-          label="關鍵字"
-          display={draft.keywords.join(", ")}
-          dirty={keywordsDirty}
-          open={openKey === "keywords"}
-          onToggle={() => toggle("keywords")}
-        >
-          <div className="tag-box">
+        {textRow("標題", "title")}
+        {textRow("作者", "author")}
+        {textRow("主旨", "subject")}
+        <InlineRow label="關鍵字">
+          <div className={`info-inline-box info-inline-tags${keywordsDirty ? " is-dirty" : ""}`}>
             {draft.keywords.map((word) => (
-              <span key={word} className="tag">
-                {word}
+              <span key={word} className="tag" title={word}>
+                <span className="tag-text">{word}</span>
                 <button
                   type="button"
                   className="tag-remove"
@@ -336,11 +314,11 @@ export default function MetadataPanel({ info, locked }: MetadataPanelProps) {
             ))}
             <input
               type="text"
-              className="tag-input"
-              autoFocus
+              className="info-inline-tag-input"
               value={keywordInput}
-              placeholder="輸入後按 Enter 或逗號新增"
+              placeholder={draft.keywords.length === 0 ? "輸入後按 Enter 或逗號" : "新增..."}
               disabled={saving}
+              aria-label="關鍵字"
               onChange={(e) => {
                 const value = e.target.value;
                 if (/[,，;；]/.test(value)) {
@@ -355,51 +333,49 @@ export default function MetadataPanel({ info, locked }: MetadataPanelProps) {
                 if (e.key === "Enter") {
                   e.preventDefault();
                   commitKeyword();
-                } else if (e.key === "Backspace" && keywordInput === "" && draft.keywords.length > 0) {
+                } else if (
+                  e.key === "Backspace" &&
+                  keywordInput === "" &&
+                  draft.keywords.length > 0
+                ) {
                   removeKeyword(draft.keywords[draft.keywords.length - 1]);
-                } else if (e.key === "Escape") {
-                  setKeywordInput("");
-                  setOpenKey(null);
                 }
               }}
             />
           </div>
-        </EditRow>
+        </InlineRow>
 
         <GroupTitle>系統與版權資訊</GroupTitle>
-        {textRow("creator", "應用程式", "creator")}
-        {textRow("producer", "PDF 製作程式", "producer")}
+        {textRow("應用程式", "creator")}
+        {textRow("PDF 製作程式", "producer")}
         {dateRow("creation")}
         {dateRow("mod")}
-        {textRow("copyright", "版權聲明", "copyright", "選填，例如 © 2026 公司名稱")}
+        {textRow("版權聲明", "copyright", "選填")}
 
         <GroupTitle>初始檢視</GroupTitle>
-        {selectRow("pageLayout", "頁面版面", "pageLayout", PAGE_LAYOUT_LABELS, [
+        {selectRow("頁面版面", "pageLayout", PAGE_LAYOUT_LABELS, [
           "default",
           "singlePage",
           "oneColumn",
           "twoPageLeft",
           "twoColumnLeft",
         ])}
-        {selectRow("zoom", "預設縮放", "zoom", ZOOM_LABELS, [
+        {selectRow("預設縮放", "zoom", ZOOM_LABELS, [
           "default",
           "fitPage",
           "fitWidth",
           "actual",
         ])}
-        {selectRow("pageMode", "導覽面板", "pageMode", PAGE_MODE_LABELS, [
+        {selectRow("導覽面板", "pageMode", PAGE_MODE_LABELS, [
           "useNone",
           "useOutlines",
           "useThumbs",
         ])}
-        <EditRow
-          label="視窗標題顯示"
-          display={draft.displayDocTitle ? "顯示文件標題" : "顯示檔名"}
-          dirty={draft.displayDocTitle !== baseline.displayDocTitle}
-          open={openKey === "displayDocTitle"}
-          onToggle={() => toggle("displayDocTitle")}
-        >
-          <label className="switch-label">
+        <InlineRow label="視窗標題顯示">
+          <label
+            className={`info-inline-box info-inline-box-switch${draft.displayDocTitle !== baseline.displayDocTitle ? " is-dirty" : ""}`}
+            title={draft.displayDocTitle ? "顯示文件標題" : "顯示檔名"}
+          >
             <input
               type="checkbox"
               role="switch"
@@ -407,96 +383,93 @@ export default function MetadataPanel({ info, locked }: MetadataPanelProps) {
               disabled={saving}
               onChange={(e) => patchDraft({ displayDocTitle: e.target.checked })}
             />
-            <span>{draft.displayDocTitle ? "視窗標題列顯示文件標題" : "視窗標題列顯示檔名"}</span>
+            <span className="info-switch-text">
+              {draft.displayDocTitle ? "顯示文件標題" : "顯示檔名"}
+            </span>
           </label>
-        </EditRow>
+        </InlineRow>
 
         <GroupTitle>進階設定</GroupTitle>
-        <EditRow
-          label="文件語言"
-          display={draft.lang}
-          dirty={draft.lang !== baseline.lang}
-          open={openKey === "lang"}
-          onToggle={() => toggle("lang")}
-          error={errors.lang}
-        >
-          <input
-            type="text"
-            className="input-text"
-            list="pdf-lang-suggestions"
-            autoFocus
-            value={draft.lang}
-            placeholder="例如 zh-TW、en-US、ja-JP"
-            disabled={saving}
-            onChange={(e) => patchDraft({ lang: e.target.value })}
-            onKeyDown={closeOnEnter}
-          />
-          <datalist id="pdf-lang-suggestions">
-            {LANG_SUGGESTIONS.map((l) => (
-              <option key={l} value={l} />
-            ))}
-          </datalist>
-          {errors.lang && <div className="info-editor-error">{errors.lang}</div>}
-        </EditRow>
-        {selectRow("direction", "閱讀方向", "direction", DIRECTION_LABELS, ["default", "l2r", "r2l"])}
+        <InlineRow label="文件語言" error={errors.lang}>
+          <div
+            className={`info-inline-box${draft.lang !== baseline.lang ? " is-dirty" : ""}${errors.lang ? " has-error" : ""}`}
+            title={draft.lang || undefined}
+          >
+            <input
+              type="text"
+              className="info-inline-input"
+              list="pdf-lang-suggestions"
+              value={draft.lang}
+              placeholder="例如 zh-TW、en-US"
+              disabled={saving}
+              aria-label="文件語言"
+              title={draft.lang || undefined}
+              onChange={(e) => patchDraft({ lang: e.target.value })}
+            />
+            <datalist id="pdf-lang-suggestions">
+              {LANG_SUGGESTIONS.map((l) => (
+                <option key={l} value={l} />
+              ))}
+            </datalist>
+          </div>
+        </InlineRow>
+        {selectRow("閱讀方向", "direction", DIRECTION_LABELS, ["default", "l2r", "r2l"])}
 
         <GroupTitle>自訂欄位</GroupTitle>
         {draft.custom.map((prop) => {
           const original = baseline.custom.find((c) => c.id === prop.id);
           const dirty = !original || original.key !== prop.key || original.value !== prop.value;
+          const fieldError = errors.custom[prop.id];
           return (
-            <EditRow
-              key={prop.id}
-              label={prop.key.trim() || "（未命名）"}
-              display={prop.value}
-              dirty={dirty}
-              open={openKey === prop.id}
-              onToggle={() => toggle(prop.id)}
-              error={errors.custom[prop.id]}
-            >
-              <div className="info-editor-fields">
-                <label className="field-label field-stack">
-                  欄位名稱
+            <div key={prop.id} className="info-item">
+              <div className="setting-row info-row">
+                <div
+                  className={`info-inline-box info-inline-box-key${dirty ? " is-dirty" : ""}${fieldError ? " has-error" : ""}`}
+                  title={prop.key || undefined}
+                >
                   <input
                     type="text"
-                    className="input-text"
-                    autoFocus={prop.key === ""}
+                    className="info-inline-input info-inline-input-left"
                     value={prop.key}
+                    placeholder="欄位名稱 (Key)"
                     disabled={saving}
+                    aria-label="自訂欄位名稱"
+                    title={prop.key || undefined}
                     onChange={(e) => patchCustom(prop.id, { key: e.target.value })}
                   />
-                </label>
-                <label className="field-label field-stack">
-                  欄位數值
-                  <input
-                    type="text"
-                    className="input-text"
-                    value={prop.value}
+                </div>
+                <div className="info-inline-cell info-inline-custom-right">
+                  <div
+                    className={`info-inline-box${dirty ? " is-dirty" : ""}`}
+                    title={prop.value || undefined}
+                  >
+                    <input
+                      type="text"
+                      className="info-inline-input"
+                      value={prop.value}
+                      placeholder="欄位數值 (Value)"
+                      disabled={saving}
+                      aria-label="自訂欄位數值"
+                      title={prop.value || undefined}
+                      onChange={(e) => patchCustom(prop.id, { value: e.target.value })}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-danger"
                     disabled={saving}
-                    onChange={(e) => patchCustom(prop.id, { value: e.target.value })}
-                    onKeyDown={closeOnEnter}
-                  />
-                </label>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-danger"
-                  disabled={saving}
-                  onClick={() => {
-                    removeCustom(prop.id);
-                    setOpenKey(null);
-                  }}
-                >
-                  刪除
-                </button>
+                    onClick={() => removeCustom(prop.id)}
+                  >
+                    刪除
+                  </button>
+                </div>
               </div>
-              {errors.custom[prop.id] && (
-                <div className="info-editor-error">{errors.custom[prop.id]}</div>
-              )}
-            </EditRow>
+              {fieldError && <div className="info-editor-error">{fieldError}</div>}
+            </div>
           );
         })}
         <div className="info-item">
-          <div className="setting-row">
+          <div className="setting-row info-row">
             <div className="setting-title">
               {draft.custom.length === 0 ? "尚無自訂欄位" : "新增更多欄位"}
             </div>
@@ -504,7 +477,9 @@ export default function MetadataPanel({ info, locked }: MetadataPanelProps) {
               type="button"
               className="btn btn-sm"
               disabled={saving}
-              onClick={() => setOpenKey(addCustom())}
+              onClick={() => {
+                addCustom();
+              }}
             >
               ＋ 新增自訂欄位
             </button>
@@ -525,7 +500,7 @@ export default function MetadataPanel({ info, locked }: MetadataPanelProps) {
       {saveError && <div className="notice notice-err">{saveError}</div>}
       {saveNotice && !hasUnsavedChanges && <div className="notice notice-ok">{saveNotice}</div>}
 
-      <div className="action-bar action-bar-sticky">
+      <div className="action-bar">
         <span className="meta-text">
           {saving
             ? "正在寫入並驗證..."
@@ -533,16 +508,13 @@ export default function MetadataPanel({ info, locked }: MetadataPanelProps) {
               ? "有欄位需要修正才能儲存"
               : hasUnsavedChanges
                 ? "有尚未儲存的變更"
-                : "沒有未儲存的變更"}
+                : ""}
         </span>
         <div className="btn-group">
           <button
             className="btn"
             disabled={!hasUnsavedChanges || saving}
-            onClick={() => {
-              resetDraft();
-              setOpenKey(null);
-            }}
+            onClick={resetDraft}
           >
             還原變更
           </button>
