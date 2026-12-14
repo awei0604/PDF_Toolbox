@@ -323,6 +323,34 @@ pub fn commit_temp_to_output(
     }
 }
 
+/// Replaces `dest` (an existing, user-approved file) with a verified temp file.
+/// The content is first copied next to `dest` and then renamed over it, so a failure while
+/// copying leaves the original untouched and the swap itself is a single rename.
+pub fn replace_file_with_temp(temp_path: &Path, dest: &Path) -> Result<(), String> {
+    if !temp_path.is_file() {
+        return Err("暫存輸出檔不存在，無法完成寫入。".to_string());
+    }
+    let dir = dest
+        .parent()
+        .ok_or_else(|| "無法判斷檔案所在資料夾。".to_string())?;
+    let sibling = dir.join(format!(".pdftoolbox-{}.tmp", uuid::Uuid::new_v4().simple()));
+
+    if let Err(err) = fs::copy(temp_path, &sibling) {
+        let _ = fs::remove_file(&sibling);
+        return Err(format_io_error("無法寫入檔案所在資料夾，原始檔案未被修改。", &err, None));
+    }
+    if let Err(err) = fs::rename(&sibling, dest) {
+        let _ = fs::remove_file(&sibling);
+        return Err(format_io_error(
+            "無法覆寫原始檔案（可能唯讀或被其他程式開啟），原始檔案未被修改。",
+            &err,
+            None,
+        ));
+    }
+    let _ = fs::remove_file(temp_path);
+    Ok(())
+}
+
 /// Removes a temp file only if it resides inside the app-managed temp directory.
 pub fn cleanup_temp_file(path: &Path) {
     let Ok(base) = app_temp_dir() else {

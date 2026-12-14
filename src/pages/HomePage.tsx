@@ -83,6 +83,10 @@ export default function HomePage({ isDragging }: HomePageProps) {
               <div className="mode-option-title">PDF 轉換</div>
               <div className="mode-option-desc">PDF 與 PNG / JPG 圖片互轉，或擷取內嵌純文字。</div>
             </button>
+            <button className="mode-option" onClick={() => setPage("security")}>
+              <div className="mode-option-title">PDF 安全</div>
+              <div className="mode-option-desc">檢視文件資訊，新增或移除開啟密碼並設定使用權限。</div>
+            </button>
           </div>
         </section>
 

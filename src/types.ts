@@ -5,6 +5,7 @@ export type NavPage =
   | "split"
   | "pages"
   | "convert"
+  | "security"
   | "settings";
 
 export interface EngineStatus {
@@ -237,11 +238,133 @@ export interface ImagesToPdfFinishedEvent {
 export interface RecentTaskRecord {
   id: string;
   timestamp: string;
-  tool: "compress" | "merge" | "split" | "pages" | "convert";
+  tool: "compress" | "merge" | "split" | "pages" | "convert" | "security";
   fileName: string;
   originalBytes?: number;
   outputBytes?: number;
   reduced?: boolean;
   detail?: string;
   outputPath: string;
+}
+
+/* PDF Security & Document Info (Phase 5) */
+export type PdfInfoStatus = "ok" | "needsPassword" | "wrongPassword" | "error";
+
+export interface PageSizeGroup {
+  widthPt: number;
+  heightPt: number;
+  count: number;
+  firstPage: number;
+}
+
+export interface PermissionsInfo {
+  printHigh: boolean;
+  printLow: boolean;
+  extract: boolean;
+  modify: boolean;
+  modifyAnnotations: boolean;
+  modifyForms: boolean;
+  modifyAssembly: boolean;
+  modifyOther: boolean;
+  accessibility: boolean;
+}
+
+export interface EncryptionInfo {
+  encrypted: boolean;
+  bits: number | null;
+  method: string | null;
+  revision: number | null;
+  ownerPasswordMatched: boolean;
+  userPasswordMatched: boolean;
+  permissions: PermissionsInfo | null;
+}
+
+export interface PdfInfoResult {
+  path: string;
+  fileName: string;
+  sizeBytes: number;
+  status: PdfInfoStatus;
+  error: string | null;
+  pageCount: number | null;
+  pageSizes: PageSizeGroup[];
+  pdfVersion: string | null;
+  title: string | null;
+  author: string | null;
+  subject: string | null;
+  creator: string | null;
+  producer: string | null;
+  creationDate: string | null;
+  modificationDate: string | null;
+  encryption: EncryptionInfo | null;
+  metadata: EditableMetadata | null;
+}
+
+export type PrintPermission = "none" | "low" | "full";
+
+export interface EncryptPermissions {
+  print: PrintPermission;
+  extract: boolean;
+  modify: boolean;
+  annotate: boolean;
+  assemble: boolean;
+}
+
+export type SecurityTab = "info" | "encrypt" | "decrypt";
+
+export interface SecurityFinishedEvent {
+  jobId: string;
+  action: "encrypt" | "decrypt";
+  status: "success" | "error" | "cancelled";
+  outputPath: string | null;
+  pageCount: number | null;
+  sizeBytes: number | null;
+  errorKind: "needsPassword" | "wrongPassword" | "restricted" | "notEncrypted" | "other" | null;
+  error: string | null;
+}
+
+export interface DateValue {
+  /** `YYYY-MM-DDTHH:mm:ss` local wall-clock time. */
+  local: string;
+  /** `""`, `Z`, or `+HH:MM` / `-HH:MM`. */
+  tz: string;
+}
+
+export interface CustomProperty {
+  key: string;
+  value: string;
+}
+
+export interface EditableMetadata {
+  keywords: string;
+  copyright: string;
+  creationDate: DateValue | null;
+  modDate: DateValue | null;
+  pageLayout: string;
+  pageMode: string;
+  zoom: string;
+  displayDocTitle: boolean;
+  lang: string;
+  direction: string;
+  custom: CustomProperty[];
+  reservedKeys: string[];
+  hasXmp: boolean;
+}
+
+export interface MetadataEditPayload {
+  title: string;
+  author: string;
+  subject: string;
+  keywords: string;
+  creator: string;
+  producer: string;
+  copyright: string;
+  creationDate: DateValue | null;
+  modDate: DateValue | null;
+  pageLayout: string;
+  pageMode: string;
+  zoom: string;
+  displayDocTitle: boolean;
+  lang: string;
+  direction: string;
+  custom: CustomProperty[];
 }

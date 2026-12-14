@@ -1,12 +1,87 @@
 use super::{CancellationToken, EngineError, EngineStatus, PdfEngineAdapter, VersionRequirement};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// A password that never appears in `Debug` output, logs, or error messages.
+/// It is handed to qpdf through stdin (`@-` argument file) so it is also absent
+/// from the process command line.
+#[derive(Clone, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(***)")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PrintPermission {
+    None,
+    Low,
+    Full,
+}
+
+/// Usage restrictions for AES-256 encryption. `true` means the action stays allowed.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EncryptPermissions {
+    pub print: PrintPermission,
+    pub extract: bool,
+    pub modify: bool,
+    pub annotate: bool,
+    pub assemble: bool,
+}
+
+impl EncryptPermissions {
+    pub fn unrestricted() -> Self {
+        Self {
+            print: PrintPermission::Full,
+            extract: true,
+            modify: true,
+            annotate: true,
+            assemble: true,
+        }
+    }
+
+    pub fn has_restrictions(&self) -> bool {
+        self.print != PrintPermission::Full
+            || !self.extract
+            || !self.modify
+            || !self.annotate
+            || !self.assemble
+    }
+}
+
+fn yn(allowed: bool) -> &'static str {
+    if allowed {
+        "y"
+    } else {
+        "n"
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ComposePageSpec {
@@ -43,6 +118,44 @@ pub enum QpdfInput {
     ComposePages {
         pages: Vec<ComposePageSpec>,
         output_path: PathBuf,
+    },
+    /// `--check` for a possibly password-protected file.
+    CheckWithPassword {
+        input_path: PathBuf,
+        password: Option<Secret>,
+    },
+    /// `--show-npages` for a possibly password-protected file.
+    PageCountWithPassword {
+        input_path: PathBuf,
+        password: Option<Secret>,
+    },
+    /// qpdf JSON (`encrypt` only, or `pages` + `encrypt` + object dump when `full`).
+    InspectJson {
+        input_path: PathBuf,
+        password: Option<Secret>,
+        full: bool,
+    },
+    /// Re-write the file with AES-256 encryption. `open_password` unlocks an already encrypted source.
+    Encrypt {
+        input_path: PathBuf,
+        output_path: PathBuf,
+        open_password: Option<Secret>,
+        user_password: Secret,
+        owner_password: Secret,
+        permissions: EncryptPermissions,
+    },
+    /// Write an unencrypted copy of a password-protected file.
+    Decrypt {
+        input_path: PathBuf,
+        output_path: PathBuf,
+        password: Option<Secret>,
+    },
+    /// Apply a qpdf JSON patch (`--update-from-json`); keeps encryption and all other objects.
+    UpdateFromJson {
+        input_path: PathBuf,
+        output_path: PathBuf,
+        json_path: PathBuf,
+        password: Option<Secret>,
     },
 }
 
@@ -117,10 +230,14 @@ impl QpdfAdapter {
         None
     }
 
-    fn build_command(exe: &Path, args: &[OsString]) -> Command {
+    fn build_command(exe: &Path, args: &[OsString], piped_stdin: bool) -> Command {
         let mut cmd = Command::new(exe);
         cmd.args(args)
-            .stdin(Stdio::null())
+            .stdin(if piped_stdin {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -231,9 +348,54 @@ impl QpdfAdapter {
         Ok(args)
     }
 
+    /// Builds `[plain flags..., @-, files...]` plus the stdin argument file holding every secret.
+    /// Returns no stdin payload when nothing secret is needed.
+    fn secret_args(
+        plain_flags: &[&str],
+        open_password: Option<&Secret>,
+        extra_secret_lines: Vec<String>,
+        files: &[OsString],
+    ) -> Result<(Vec<OsString>, Option<Vec<u8>>), EngineError> {
+        let mut lines: Vec<String> = Vec::new();
+        if let Some(pw) = open_password.filter(|p| !p.is_empty()) {
+            lines.push(format!("--password={}", pw.expose()));
+        }
+        lines.extend(extra_secret_lines);
+
+        for line in &lines {
+            if line.contains('\n') || line.contains('\r') {
+                return Err(EngineError::InvalidInput(
+                    "密碼不可包含換行字元。".to_string(),
+                ));
+            }
+        }
+
+        let mut args: Vec<OsString> = plain_flags.iter().map(OsString::from).collect();
+        let stdin = if lines.is_empty() {
+            None
+        } else {
+            args.push(OsString::from("@-"));
+            let mut payload = lines.join("\n");
+            payload.push('\n');
+            Some(payload.into_bytes())
+        };
+        args.extend(files.iter().cloned());
+        Ok((args, stdin))
+    }
+
     async fn run_args(
         &self,
         args: &[OsString],
+        cancel: CancellationToken,
+    ) -> Result<QpdfOutput, EngineError> {
+        self.run_args_stdin(args, None, cancel).await
+    }
+
+    /// Runs qpdf, optionally feeding an argument file through stdin (`@-` must then be in `args`).
+    async fn run_args_stdin(
+        &self,
+        args: &[OsString],
+        stdin_data: Option<Vec<u8>>,
         mut cancel: CancellationToken,
     ) -> Result<QpdfOutput, EngineError> {
         if cancel.is_cancelled() {
@@ -246,13 +408,22 @@ impl QpdfAdapter {
             engine: self.id().to_string(),
         })?;
 
-        let mut child = Self::build_command(&exe, args)
+        let mut child = Self::build_command(&exe, args, stdin_data.is_some())
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| EngineError::SpawnFailed {
                 engine: self.id().to_string(),
                 reason: e.to_string(),
             })?;
+
+        if let Some(data) = stdin_data {
+            use tokio::io::AsyncWriteExt;
+            if let Some(mut stdin) = child.stdin.take() {
+                // qpdf may exit before reading everything (e.g. bad input file); that is not an error here.
+                let _ = stdin.write_all(&data).await;
+                let _ = stdin.shutdown().await;
+            }
+        }
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
@@ -463,6 +634,114 @@ impl PdfEngineAdapter for QpdfAdapter {
             QpdfInput::ComposePages { pages, output_path } => {
                 let args = Self::build_compose_args(&pages, &output_path)?;
                 self.run_args(&args, cancel).await
+            }
+            QpdfInput::CheckWithPassword {
+                input_path,
+                password,
+            } => {
+                let (args, stdin) = Self::secret_args(
+                    &["--check"],
+                    password.as_ref(),
+                    Vec::new(),
+                    &[input_path.into_os_string()],
+                )?;
+                self.run_args_stdin(&args, stdin, cancel).await
+            }
+            QpdfInput::PageCountWithPassword {
+                input_path,
+                password,
+            } => {
+                let (args, stdin) = Self::secret_args(
+                    &["--show-npages"],
+                    password.as_ref(),
+                    Vec::new(),
+                    &[input_path.into_os_string()],
+                )?;
+                self.run_args_stdin(&args, stdin, cancel).await
+            }
+            QpdfInput::InspectJson {
+                input_path,
+                password,
+                full,
+            } => {
+                let mut plain = vec!["--json=2"];
+                if full {
+                    plain.extend(["--json-key=pages", "--json-key=encrypt", "--json-key=qpdf"]);
+                } else {
+                    plain.push("--json-key=encrypt");
+                }
+                let (args, stdin) = Self::secret_args(
+                    &plain,
+                    password.as_ref(),
+                    Vec::new(),
+                    &[input_path.into_os_string()],
+                )?;
+                self.run_args_stdin(&args, stdin, cancel).await
+            }
+            QpdfInput::Encrypt {
+                input_path,
+                output_path,
+                open_password,
+                user_password,
+                owner_password,
+                permissions,
+            } => {
+                let secret_lines = vec![
+                    "--encrypt".to_string(),
+                    format!("--user-password={}", user_password.expose()),
+                    format!("--owner-password={}", owner_password.expose()),
+                    "--bits=256".to_string(),
+                    format!(
+                        "--print={}",
+                        match permissions.print {
+                            PrintPermission::None => "none",
+                            PrintPermission::Low => "low",
+                            PrintPermission::Full => "full",
+                        }
+                    ),
+                    format!("--extract={}", yn(permissions.extract)),
+                    format!("--modify-other={}", yn(permissions.modify)),
+                    format!("--annotate={}", yn(permissions.annotate)),
+                    format!("--form={}", yn(permissions.annotate)),
+                    format!("--assemble={}", yn(permissions.assemble)),
+                    "--".to_string(),
+                ];
+                let (args, stdin) = Self::secret_args(
+                    &[],
+                    open_password.as_ref(),
+                    secret_lines,
+                    &[input_path.into_os_string(), output_path.into_os_string()],
+                )?;
+                self.run_args_stdin(&args, stdin, cancel).await
+            }
+            QpdfInput::UpdateFromJson {
+                input_path,
+                output_path,
+                json_path,
+                password,
+            } => {
+                let mut flag = OsString::from("--update-from-json=");
+                flag.push(json_path.as_os_str());
+                let (args, stdin) = Self::secret_args(
+                    &[],
+                    password.as_ref(),
+                    Vec::new(),
+                    &[flag, input_path.into_os_string(), output_path.into_os_string()],
+                )?;
+                self.run_args_stdin(&args, stdin, cancel).await
+            }
+            QpdfInput::Decrypt {
+                input_path,
+                output_path,
+                password,
+            } => {
+                let (args, stdin) = Self::secret_args(
+                    &["--decrypt"],
+                    password.as_ref(),
+                    Vec::new(),
+                    &[input_path.into_os_string(), output_path.into_os_string()],
+                )?;
+                self.run_args_stdin(&args, stdin, cancel).await
             }
         }
     }

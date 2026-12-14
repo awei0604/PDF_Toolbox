@@ -8,6 +8,7 @@ import { useCompressStore } from "./store/useCompressStore";
 import { useConvertStore } from "./store/useConvertStore";
 import { useMergeStore } from "./store/useMergeStore";
 import { usePageManageStore } from "./store/usePageManageStore";
+import { useSecurityStore } from "./store/useSecurityStore";
 import { useSplitStore } from "./store/useSplitStore";
 import HomePage from "./pages/HomePage";
 import CompressPage from "./pages/CompressPage";
@@ -15,6 +16,7 @@ import MergePage from "./pages/MergePage";
 import SplitPage from "./pages/SplitPage";
 import PageManagePage from "./pages/PageManagePage";
 import ConvertPage from "./pages/ConvertPage";
+import SecurityPage from "./pages/SecurityPage";
 import SettingsPage from "./pages/SettingsPage";
 import type {
   BatchFinishedEvent,
@@ -23,6 +25,7 @@ import type {
   ImagesToPdfProgressEvent,
   MergeFinishedEvent,
   PageComposeFinishedEvent,
+  SecurityFinishedEvent,
   SplitFinishedEvent,
   SplitProgressEvent,
 } from "./types";
@@ -42,6 +45,9 @@ export default function App() {
     (s) => s.isRunningLocal || s.activeRustJobId !== null,
   );
 
+  const securityBusy = useSecurityStore((s) => s.activeJobId !== null || s.saving);
+  const securityDirty = useSecurityStore((s) => s.hasUnsavedChanges);
+
   const [isDragging, setIsDragging] = useState(false);
 
   useEffect(() => {
@@ -57,6 +63,7 @@ export default function App() {
     let unlistenPageComposeFinished: (() => void) | undefined;
     let unlistenConvertProgress: (() => void) | undefined;
     let unlistenConvertFinished: (() => void) | undefined;
+    let unlistenSecurityFinished: (() => void) | undefined;
     let unlistenDragDrop: (() => void) | undefined;
     let unlistenCloseRequested: (() => void) | undefined;
 
@@ -70,6 +77,18 @@ export default function App() {
           }
           if (pmState.hasUnsavedChanges) {
             const shouldDiscard = await pmState.requestDiscardConfirmation();
+            if (!shouldDiscard) {
+              event.preventDefault();
+              return;
+            }
+          }
+          const secState = useSecurityStore.getState();
+          if (secState.discardModalOpen) {
+            event.preventDefault();
+            return;
+          }
+          if (secState.hasUnsavedChanges) {
+            const shouldDiscard = await secState.requestDiscardConfirmation();
             if (!shouldDiscard) {
               event.preventDefault();
             }
@@ -116,6 +135,11 @@ export default function App() {
         (event) => useConvertStore.getState().handleImagesFinished(event.payload),
       );
 
+      unlistenSecurityFinished = await listen<SecurityFinishedEvent>(
+        "security-finished",
+        (event) => useSecurityStore.getState().handleFinished(event.payload),
+      );
+
       unlistenDragDrop = await getCurrentWebview().onDragDropEvent((event) => {
         if (event.payload.type === "over" || event.payload.type === "enter") {
           setIsDragging(true);
@@ -145,6 +169,11 @@ export default function App() {
               } else {
                 void pmState.prepareInsertPdf(droppedPaths[0]);
               }
+            }
+          } else if (currentPage === "security") {
+            const secState = useSecurityStore.getState();
+            if (!secState.activeJobId && !secState.saving) {
+              void secState.openFile(droppedPaths[0]);
             }
           } else if (currentPage === "convert") {
             const cvState = useConvertStore.getState();
@@ -196,6 +225,7 @@ export default function App() {
       unlistenPageComposeFinished?.();
       unlistenConvertProgress?.();
       unlistenConvertFinished?.();
+      unlistenSecurityFinished?.();
       unlistenDragDrop?.();
       unlistenCloseRequested?.();
     };
@@ -263,15 +293,19 @@ export default function App() {
             <span>PDF 轉換</span>
             {convertBusy && <span className="nav-tag">處理中</span>}
           </button>
-        </nav>
-
-        <div className="nav-group" aria-label="規劃中功能">
-          <div className="nav-section-label">後續版本</div>
-          <button type="button" className="nav-item" disabled>
+          <button
+            type="button"
+            className={`nav-item ${page === "security" ? "active" : ""}`}
+            onClick={() => setPage("security")}
+          >
             <span>PDF 安全</span>
-            <span className="nav-tag">尚未提供</span>
+            {securityBusy ? (
+              <span className="nav-tag">處理中</span>
+            ) : securityDirty ? (
+              <span className="nav-tag">未儲存</span>
+            ) : null}
           </button>
-        </div>
+        </nav>
 
         <div className="sidebar-footer">
           <button
@@ -291,6 +325,7 @@ export default function App() {
         {page === "split" && <SplitPage isDragging={isDragging} />}
         {page === "pages" && <PageManagePage isDragging={isDragging} />}
         {page === "convert" && <ConvertPage isDragging={isDragging} />}
+        {page === "security" && <SecurityPage isDragging={isDragging} />}
         {page === "settings" && <SettingsPage />}
       </main>
       <UnsavedChangesModal />

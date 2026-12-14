@@ -1,12 +1,16 @@
 import { useEffect, useRef } from "react";
 import { useAppStore } from "../store/useAppStore";
 import { usePageManageStore } from "../store/usePageManageStore";
+import { useSecurityStore } from "../store/useSecurityStore";
 
 export default function UnsavedChangesModal() {
-  const open = usePageManageStore((s) => s.discardModalOpen);
-  const resolveDiscardConfirmation = usePageManageStore(
-    (s) => s.resolveDiscardConfirmation,
-  );
+  const pagesOpen = usePageManageStore((s) => s.discardModalOpen);
+  const securityOpen = useSecurityStore((s) => s.discardModalOpen);
+  const open = pagesOpen || securityOpen;
+  const returnPage = securityOpen ? "security" : "pages";
+  const resolvePages = usePageManageStore((s) => s.resolveDiscardConfirmation);
+  const resolveSecurity = useSecurityStore((s) => s.resolveDiscardConfirmation);
+  const resolveDiscardConfirmation = securityOpen ? resolveSecurity : resolvePages;
   const continueBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
@@ -29,8 +33,8 @@ export default function UnsavedChangesModal() {
   if (!open) return null;
 
   function handleContinueEditing() {
-    if (useAppStore.getState().page !== "pages") {
-      useAppStore.getState().setPage("pages");
+    if (useAppStore.getState().page !== returnPage) {
+      useAppStore.getState().setPage(returnPage);
     }
     resolveDiscardConfirmation(false);
   }

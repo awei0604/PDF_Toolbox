@@ -40,6 +40,9 @@ pub fn run() {
             commands::convert::save_rendered_page_image,
             commands::convert::save_extracted_text,
             commands::convert::start_images_to_pdf_job,
+            commands::security::inspect_pdf_info,
+            commands::pdf_metadata::save_pdf_metadata,
+            commands::security::start_security_job,
         ])
         .run(tauri::generate_context!())
         .expect("error while running PDF Toolbox application");

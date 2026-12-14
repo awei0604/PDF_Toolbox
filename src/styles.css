@@ -1049,3 +1049,197 @@ body {
     transition-duration: 0.01ms !important;
   }
 }
+
+
+/* PDF 安全與文件資訊 */
+.info-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.info-value {
+  font-size: 0.93rem;
+  color: var(--text-primary);
+  text-align: right;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.info-sublist {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
+  gap: var(--space-4);
+  padding: var(--space-3) var(--space-4);
+  background-color: var(--bg-app);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+}
+
+.field-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-2);
+}
+
+/* 可編輯文件屬性 */
+.info-item {
+  border-bottom: 1px solid var(--border-default);
+}
+
+.info-item > .setting-row {
+  border-bottom: none;
+}
+
+.info-group-title {
+  margin-top: var(--space-4);
+  padding: 0.5rem 0 0.35rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border-strong);
+}
+
+.info-group-title:first-child {
+  margin-top: 0;
+}
+
+.info-value-editable {
+  background: none;
+  border: none;
+  padding: 0.1rem 0.25rem;
+  margin: -0.1rem -0.25rem;
+  font: inherit;
+  font-size: 0.93rem;
+  color: var(--text-primary);
+  cursor: pointer;
+  text-align: right;
+}
+
+.info-value-editable:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.info-value-editable:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.info-value-editable.is-dirty {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.info-value-editable.has-error {
+  color: var(--status-err);
+}
+
+.info-editor {
+  padding: 0 0 var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.info-editor .input-text,
+.info-editor .input-select {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.info-editor-fields {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-3);
+}
+
+.info-editor-fields .field-label {
+  flex: 1 1 14rem;
+}
+
+.info-editor-fields .input-select,
+.info-editor-fields .input-date {
+  flex: 0 1 18rem;
+  width: auto;
+}
+
+.info-editor-error {
+  padding: 0 0 var(--space-2);
+  font-size: 0.86rem;
+  color: var(--status-err);
+}
+
+.switch-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+  font-size: 0.92rem;
+  cursor: pointer;
+}
+
+.tag-box {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  padding: 0.4rem;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+}
+
+.tag-box:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.1rem 0.2rem 0.1rem 0.55rem;
+  background: var(--accent-subtle);
+  border: 1px solid var(--border-default);
+  font-size: 0.88rem;
+}
+
+.tag-remove {
+  border: none;
+  background: none;
+  cursor: pointer;
+  font-size: 1rem;
+  line-height: 1;
+  padding: 0 0.3rem;
+  color: var(--text-muted);
+}
+
+.tag-remove:hover {
+  color: var(--status-err);
+}
+
+.tag-input {
+  flex: 1 1 12rem;
+  min-width: 8rem;
+  border: none;
+  outline: none;
+  background: transparent;
+  font: inherit;
+  font-size: 0.92rem;
+  padding: 0.25rem;
+}
+
+.action-bar-sticky {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
+  background: var(--bg-app);
+  padding-top: var(--space-3);
+  padding-bottom: var(--space-3);
+  border-top: 1px solid var(--border-default);
+}
