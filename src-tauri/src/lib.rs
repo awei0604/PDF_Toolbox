@@ -2,8 +2,11 @@ pub mod commands;
 pub mod engines;
 pub mod fs_safe;
 pub mod page_range;
+pub mod preview_protocol;
 pub mod tasks;
 
+use preview_protocol::{serve_preview_request, PreviewRegistry};
+use tauri::Manager;
 use tasks::TaskRegistry;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -11,6 +14,15 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(TaskRegistry::default())
+        .manage(PreviewRegistry::default())
+        .register_asynchronous_uri_scheme_protocol("pdfpreview", |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let registry = app.state::<PreviewRegistry>();
+                let response = serve_preview_request(&registry, &request);
+                responder.respond(response);
+            });
+        })
         .invoke_handler(tauri::generate_handler![
             commands::system::inspect_system_health,
             commands::system::get_temp_dir_stats,
@@ -21,6 +33,9 @@ pub fn run() {
             commands::merge_split::start_merge_job,
             commands::merge_split::start_split_job,
             commands::merge_split::cancel_task,
+            commands::page_manage::open_preview_pdf,
+            commands::page_manage::release_preview_pdfs,
+            commands::page_manage::start_page_compose_job,
         ])
         .run(tauri::generate_context!())
         .expect("error while running PDF Toolbox application");

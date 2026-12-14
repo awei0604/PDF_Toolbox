@@ -141,3 +141,31 @@ export function validateSplitInput(
     error: null,
   };
 }
+
+/**
+ * Expands a page specification such as `"1, 3-5"` into an ordered array `[1, 3, 4, 5]`.
+ */
+export function expandPageSpecToNumbers(
+  spec: string,
+  totalPages: number,
+): { pages: number[]; error: string | null } {
+  const trimmed = spec.trim();
+  if (!trimmed) {
+    return { pages: [], error: "請輸入要插入的頁碼，例如 1-3 或 1, 4。" };
+  }
+
+  const tokens = trimmed.split(/[,;，；\n]/);
+  const pages: number[] = [];
+
+  for (const tok of tokens) {
+    const parsed = parseSingleRangeToken(tok, totalPages);
+    if ("error" in parsed) {
+      return { pages: [], error: parsed.error };
+    }
+    for (let p = parsed.start; p <= parsed.end; p += 1) {
+      pages.push(p);
+    }
+  }
+
+  return { pages, error: null };
+}

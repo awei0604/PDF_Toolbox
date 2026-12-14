@@ -75,9 +75,9 @@ export default function HomePage({ isDragging }: HomePageProps) {
               <div className="mode-option-title">PDF 分割</div>
               <div className="mode-option-desc">依單頁、頁碼範圍、固定頁數分割或擷取頁面。</div>
             </button>
-            <button className="mode-option" disabled>
+            <button className="mode-option" onClick={() => setPage("pages")}>
               <div className="mode-option-title">頁面管理</div>
-              <div className="mode-option-desc">尚未提供</div>
+              <div className="mode-option-desc">檢視縮圖與預覽，調整順序、旋轉、增刪或插入頁面。</div>
             </button>
           </div>
         </section>

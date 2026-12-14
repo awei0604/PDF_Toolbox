@@ -8,6 +8,14 @@ use tokio::process::Command;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+#[derive(Debug, Clone)]
+pub struct ComposePageSpec {
+    pub source_path: PathBuf,
+    pub source_page: u32,
+    /// Relative clockwise rotation in degrees: 0, 90, 180, or 270.
+    pub rotation_delta: u16,
+}
+
 /// Supported qpdf operations.
 #[derive(Debug, Clone)]
 pub enum QpdfInput {
@@ -29,6 +37,11 @@ pub enum QpdfInput {
     ExtractPages {
         input_path: PathBuf,
         page_spec: String,
+        output_path: PathBuf,
+    },
+    /// Compose an arbitrary sequence of pages from one or more source PDFs with per-page relative rotations.
+    ComposePages {
+        pages: Vec<ComposePageSpec>,
         output_path: PathBuf,
     },
 }
@@ -117,6 +130,105 @@ impl QpdfAdapter {
         }
 
         cmd
+    }
+
+    /// Formats a sequence of 1-based page numbers, collapsing consecutive ascending runs
+    /// (e.g. `[1, 2, 3, 5, 5, 7, 8]` -> `"1-3,5,5,7-8"`) to keep CLI arguments compact.
+    fn format_page_run(nums: &[u32]) -> String {
+        let mut tokens: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < nums.len() {
+            let start = nums[i];
+            let mut end = start;
+            while i + 1 < nums.len() && nums[i + 1] == end + 1 {
+                end = nums[i + 1];
+                i += 1;
+            }
+            if end > start {
+                tokens.push(format!("{start}-{end}"));
+            } else {
+                tokens.push(start.to_string());
+            }
+            i += 1;
+        }
+        tokens.join(",")
+    }
+
+    pub fn build_compose_args(
+        pages: &[ComposePageSpec],
+        output_path: &Path,
+    ) -> Result<Vec<OsString>, EngineError> {
+        if pages.is_empty() {
+            return Err(EngineError::InvalidInput(
+                "輸出文件至少需要保留 1 頁。".to_string(),
+            ));
+        }
+
+        let mut args = Vec::new();
+        args.push(OsString::from("--empty"));
+        args.push(OsString::from("--pages"));
+
+        // Coalesce consecutive pages sharing the same source PDF path.
+        let mut idx = 0;
+        while idx < pages.len() {
+            let current_source = &pages[idx].source_path;
+            let mut run_pages = Vec::new();
+            while idx < pages.len() && &pages[idx].source_path == current_source {
+                if pages[idx].source_page == 0 {
+                    return Err(EngineError::InvalidInput(
+                        "頁碼必須從 1 開始。".to_string(),
+                    ));
+                }
+                run_pages.push(pages[idx].source_page);
+                idx += 1;
+            }
+            args.push(current_source.clone().into_os_string());
+            args.push(OsString::from(Self::format_page_run(&run_pages)));
+        }
+
+        args.push(OsString::from("--"));
+
+        // Group 1-based output page indices by relative clockwise rotation angle.
+        let mut rot_90 = Vec::new();
+        let mut rot_180 = Vec::new();
+        let mut rot_270 = Vec::new();
+
+        for (i, item) in pages.iter().enumerate() {
+            let out_page = (i + 1) as u32;
+            match item.rotation_delta % 360 {
+                0 => {}
+                90 => rot_90.push(out_page),
+                180 => rot_180.push(out_page),
+                270 => rot_270.push(out_page),
+                other => {
+                    return Err(EngineError::InvalidInput(format!(
+                        "不支援的旋轉角度：{other}（僅支援 90 度倍數）。"
+                    )));
+                }
+            }
+        }
+
+        if !rot_90.is_empty() {
+            args.push(OsString::from(format!(
+                "--rotate=+90:{}",
+                Self::format_page_run(&rot_90)
+            )));
+        }
+        if !rot_180.is_empty() {
+            args.push(OsString::from(format!(
+                "--rotate=+180:{}",
+                Self::format_page_run(&rot_180)
+            )));
+        }
+        if !rot_270.is_empty() {
+            args.push(OsString::from(format!(
+                "--rotate=+270:{}",
+                Self::format_page_run(&rot_270)
+            )));
+        }
+
+        args.push(output_path.as_os_str().to_os_string());
+        Ok(args)
     }
 
     async fn run_args(
@@ -346,6 +458,10 @@ impl PdfEngineAdapter for QpdfAdapter {
                     OsString::from("--"),
                     output_path.into_os_string(),
                 ];
+                self.run_args(&args, cancel).await
+            }
+            QpdfInput::ComposePages { pages, output_path } => {
+                let args = Self::build_compose_args(&pages, &output_path)?;
                 self.run_args(&args, cancel).await
             }
         }

@@ -52,8 +52,11 @@ PDF Toolbox 為一款本機優先（Local-First）的 Windows 10 / 11 x64 桌面
 
 - **模組化狀態管理 (`src/store/`)**：
   - `useAppStore`：導覽狀態、引擎健康檢查、持久化偏好設定與本機最近任務紀錄。
-  - `useCompressStore`、`useMergeStore`、`useSplitStore`：各功能獨立工作區狀態，避免單一全域 Store 膨脹。
+  - `useCompressStore`、`useMergeStore`、`useSplitStore`、`usePageManageStore`：各功能獨立工作區狀態，避免單一全域 Store 膨脹。
 - **無競態任務識別**：前端啟動背景任務前先行產生 `jobId`／`batchId` 並寫入執行狀態，再傳遞予 Rust `TaskRegistry` 註冊，確保極速完成的背景事件不會早於 `invoke` 回傳而被漏接；所有背景任務統一由 `cancel_task` 取消。
+- **本機大型 PDF 分段預覽協定 (`pdfpreview://`)**：
+  - 僅經使用者選取並由 `PreviewRegistry` 授權之白名單 UUID 可透過 `pdfpreview` 自訂協定讀取，杜絕任意路徑存取。
+  - 支援 HTTP `Range: bytes=start-end`（`206 Partial Content`），前端透過 `PDFDataRangeTransport` 每次僅讀取 64 KB 區段，搭配 `IntersectionObserver` 與雙執行緒併發上限渲染縮圖，開啟大型多頁 PDF 時不會一次將整份文件或高解析度頁面載入記憶體。
 
 ## 5. 檔案與處理安全規範
 

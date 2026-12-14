@@ -1,4 +1,4 @@
-export type NavPage = "home" | "compress" | "merge" | "split" | "settings";
+export type NavPage = "home" | "compress" | "merge" | "split" | "pages" | "settings";
 
 export interface EngineStatus {
   id: string;
@@ -148,11 +148,47 @@ export interface SplitFinishedEvent {
   error: string | null;
 }
 
+/* Page Management & Preview */
+export interface PreviewDocMeta {
+  docId: string;
+  path: string;
+  name: string;
+  sizeBytes: number;
+  pageCount: number;
+}
+
+export type RotationAngle = 0 | 90 | 180 | 270;
+
+export interface ManagedPageItem {
+  id: string;
+  docId: string;
+  sourcePath: string;
+  sourceName: string;
+  sourcePage: number;
+  rotationDelta: RotationAngle;
+  isExternal: boolean;
+}
+
+export interface PageComposeFinishedEvent {
+  jobId: string;
+  status: "success" | "error" | "cancelled";
+  outputPath: string | null;
+  pageCount: number | null;
+  sizeBytes: number | null;
+  error: string | null;
+}
+
+export interface PageComposeResultSummary {
+  outputPath: string;
+  pageCount: number;
+  sizeBytes: number;
+}
+
 /* Recent History */
 export interface RecentTaskRecord {
   id: string;
   timestamp: string;
-  tool: "compress" | "merge" | "split";
+  tool: "compress" | "merge" | "split" | "pages";
   fileName: string;
   originalBytes?: number;
   outputBytes?: number;

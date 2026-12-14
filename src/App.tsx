@@ -1,19 +1,24 @@
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import UnsavedChangesModal from "./components/UnsavedChangesModal";
 import { useAppStore } from "./store/useAppStore";
 import { useCompressStore } from "./store/useCompressStore";
 import { useMergeStore } from "./store/useMergeStore";
+import { usePageManageStore } from "./store/usePageManageStore";
 import { useSplitStore } from "./store/useSplitStore";
 import HomePage from "./pages/HomePage";
 import CompressPage from "./pages/CompressPage";
 import MergePage from "./pages/MergePage";
 import SplitPage from "./pages/SplitPage";
+import PageManagePage from "./pages/PageManagePage";
 import SettingsPage from "./pages/SettingsPage";
 import type {
   BatchFinishedEvent,
   CompressionProgressEvent,
   MergeFinishedEvent,
+  PageComposeFinishedEvent,
   SplitFinishedEvent,
   SplitProgressEvent,
 } from "./types";
@@ -27,6 +32,8 @@ export default function App() {
   const activeBatchId = useCompressStore((s) => s.activeBatchId);
   const activeMergeJobId = useMergeStore((s) => s.activeMergeJobId);
   const activeSplitJobId = useSplitStore((s) => s.activeSplitJobId);
+  const activePagesJobId = usePageManageStore((s) => s.activeJobId);
+  const hasUnsavedPageEdits = usePageManageStore((s) => s.hasUnsavedChanges);
 
   const [isDragging, setIsDragging] = useState(false);
 
@@ -45,9 +52,26 @@ export default function App() {
     let unlistenMergeFinished: (() => void) | undefined;
     let unlistenSplitProgress: (() => void) | undefined;
     let unlistenSplitFinished: (() => void) | undefined;
+    let unlistenPageComposeFinished: (() => void) | undefined;
     let unlistenDragDrop: (() => void) | undefined;
+    let unlistenCloseRequested: (() => void) | undefined;
 
     async function setupListeners() {
+      unlistenCloseRequested = await getCurrentWindow().onCloseRequested(
+        async (event) => {
+          const pmState = usePageManageStore.getState();
+          if (pmState.discardModalOpen) {
+            event.preventDefault();
+            return;
+          }
+          if (pmState.hasUnsavedChanges) {
+            const shouldDiscard = await pmState.requestDiscardConfirmation();
+            if (!shouldDiscard) {
+              event.preventDefault();
+            }
+          }
+        },
+      );
       unlistenProgress = await listen<CompressionProgressEvent>(
         "compression-progress",
         (event) => useCompressStore.getState().handleProgressEvent(event.payload),
@@ -73,6 +97,11 @@ export default function App() {
         (event) => useSplitStore.getState().handleSplitFinished(event.payload),
       );
 
+      unlistenPageComposeFinished = await listen<PageComposeFinishedEvent>(
+        "page-compose-finished",
+        (event) => usePageManageStore.getState().handleSaveFinished(event.payload),
+      );
+
       unlistenDragDrop = await getCurrentWebview().onDragDropEvent((event) => {
         if (event.payload.type === "over" || event.payload.type === "enter") {
           setIsDragging(true);
@@ -93,6 +122,15 @@ export default function App() {
             const splitState = useSplitStore.getState();
             if (!splitState.activeSplitJobId) {
               void splitState.setSplitPath(droppedPaths[0]);
+            }
+          } else if (currentPage === "pages") {
+            const pmState = usePageManageStore.getState();
+            if (!pmState.activeJobId) {
+              if (!pmState.primaryDoc) {
+                void pmState.openPrimaryPdf(droppedPaths[0]);
+              } else {
+                void pmState.prepareInsertPdf(droppedPaths[0]);
+              }
             }
           } else {
             const compressState = useCompressStore.getState();
@@ -116,7 +154,9 @@ export default function App() {
       unlistenMergeFinished?.();
       unlistenSplitProgress?.();
       unlistenSplitFinished?.();
+      unlistenPageComposeFinished?.();
       unlistenDragDrop?.();
+      unlistenCloseRequested?.();
     };
   }, [setPage]);
 
@@ -162,14 +202,22 @@ export default function App() {
             <span>PDF 分割</span>
             {activeSplitJobId && <span className="nav-tag">處理中</span>}
           </button>
+          <button
+            type="button"
+            className={`nav-item ${page === "pages" ? "active" : ""}`}
+            onClick={() => setPage("pages")}
+          >
+            <span>頁面管理</span>
+            {activePagesJobId ? (
+              <span className="nav-tag">處理中</span>
+            ) : hasUnsavedPageEdits ? (
+              <span className="nav-tag">未儲存</span>
+            ) : null}
+          </button>
         </nav>
 
         <div className="nav-group" aria-label="規劃中功能">
           <div className="nav-section-label">後續版本</div>
-          <button type="button" className="nav-item" disabled>
-            <span>頁面管理</span>
-            <span className="nav-tag">尚未提供</span>
-          </button>
           <button type="button" className="nav-item" disabled>
             <span>PDF 轉換</span>
             <span className="nav-tag">尚未提供</span>
@@ -196,8 +244,10 @@ export default function App() {
         {page === "compress" && <CompressPage isDragging={isDragging} />}
         {page === "merge" && <MergePage isDragging={isDragging} />}
         {page === "split" && <SplitPage isDragging={isDragging} />}
+        {page === "pages" && <PageManagePage isDragging={isDragging} />}
         {page === "settings" && <SettingsPage />}
       </main>
+      <UnsavedChangesModal />
     </div>
   );
 }
