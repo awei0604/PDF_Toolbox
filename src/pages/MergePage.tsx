@@ -3,6 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import UploadDropzone from "../components/UploadDropzone";
 import { useAppStore } from "../store/useAppStore";
+import { useMergeStore } from "../store/useMergeStore";
 import { formatBytes } from "../utils/format";
 
 interface MergePageProps {
@@ -10,22 +11,23 @@ interface MergePageProps {
 }
 
 export default function MergePage({ isDragging }: MergePageProps) {
-  const mergeFiles = useAppStore((s) => s.mergeFiles);
-  const inspectingMerge = useAppStore((s) => s.inspectingMerge);
-  const mergeOutputDir = useAppStore((s) => s.mergeOutputDir);
-  const mergeOutputName = useAppStore((s) => s.mergeOutputName);
-  const activeMergeJobId = useAppStore((s) => s.activeMergeJobId);
-  const mergeError = useAppStore((s) => s.mergeError);
-  const mergeResult = useAppStore((s) => s.mergeResult);
+  const defaultOutputDir = useAppStore((s) => s.defaultOutputDir);
+  const mergeFiles = useMergeStore((s) => s.mergeFiles);
+  const inspectingMerge = useMergeStore((s) => s.inspectingMerge);
+  const mergeOutputDir = useMergeStore((s) => s.mergeOutputDir);
+  const mergeOutputName = useMergeStore((s) => s.mergeOutputName);
+  const activeMergeJobId = useMergeStore((s) => s.activeMergeJobId);
+  const mergeError = useMergeStore((s) => s.mergeError);
+  const mergeResult = useMergeStore((s) => s.mergeResult);
 
-  const addMergePaths = useAppStore((s) => s.addMergePaths);
-  const moveMergeFile = useAppStore((s) => s.moveMergeFile);
-  const removeMergeFile = useAppStore((s) => s.removeMergeFile);
-  const clearMergeFiles = useAppStore((s) => s.clearMergeFiles);
-  const setMergeOutputDir = useAppStore((s) => s.setMergeOutputDir);
-  const setMergeOutputName = useAppStore((s) => s.setMergeOutputName);
-  const startMerge = useAppStore((s) => s.startMerge);
-  const cancelMerge = useAppStore((s) => s.cancelMerge);
+  const addMergePaths = useMergeStore((s) => s.addMergePaths);
+  const moveMergeFile = useMergeStore((s) => s.moveMergeFile);
+  const removeMergeFile = useMergeStore((s) => s.removeMergeFile);
+  const clearMergeFiles = useMergeStore((s) => s.clearMergeFiles);
+  const setMergeOutputDir = useMergeStore((s) => s.setMergeOutputDir);
+  const setMergeOutputName = useMergeStore((s) => s.setMergeOutputName);
+  const startMerge = useMergeStore((s) => s.startMerge);
+  const cancelMerge = useMergeStore((s) => s.cancelMerge);
 
   const [revealError, setRevealError] = useState<string | null>(null);
 
@@ -90,7 +92,7 @@ export default function MergePage({ isDragging }: MergePageProps) {
 
       <div className="page-body">
         {mergeFiles.length === 0 ? (
-          <section className="section section-grow">
+          <section className="section">
             <UploadDropzone
               title="點擊或拖放多份 PDF 檔案至此"
               hint="選取 2 份以上 PDF 進行合併"
@@ -180,8 +182,11 @@ export default function MergePage({ isDragging }: MergePageProps) {
           </div>
 
           <div className="path-bar">
-            <span className="path-text" title={mergeOutputDir ?? "與第一份檔案相同資料夾"}>
-              {mergeOutputDir ?? "與第一份檔案相同資料夾"}
+            <span
+              className="path-text"
+              title={mergeOutputDir ?? defaultOutputDir ?? "與第一份檔案相同資料夾"}
+            >
+              {mergeOutputDir ?? defaultOutputDir ?? "與第一份檔案相同資料夾"}
             </span>
             <div className="btn-group">
               <button

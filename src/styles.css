@@ -155,6 +155,7 @@ body {
   flex: 1;
   min-width: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   background-color: var(--bg-surface);
   display: flex;
   flex-direction: column;
@@ -196,11 +197,6 @@ body {
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
-}
-
-.section-grow {
-  flex: 1;
-  min-height: 0;
 }
 
 .section + .section {
@@ -286,15 +282,16 @@ body {
   flex-wrap: wrap;
 }
 
-/* Dropzone */
+/* Dropzone — identical fixed-ratio size across all pages */
 .dropzone {
   width: 100%;
+  height: clamp(11rem, 26vh, 17.5rem);
+  flex: none;
   border: 1px dashed #cbd5e1;
   border-radius: var(--radius-md);
   background-color: #f3f4f6;
   color: #9ca3af;
-  padding: clamp(1.8rem, 4vh, 3.2rem) clamp(1.5rem, 2.5vw, 2.5rem);
-  min-height: clamp(9.5rem, 22vh, 16rem);
+  padding: clamp(1.5rem, 3vh, 2.5rem) clamp(1.5rem, 2.5vw, 2.5rem);
   display: flex;
   flex-direction: column;
   justify-content: center;
@@ -307,10 +304,6 @@ body {
     background-color 140ms ease,
     border-color 140ms ease,
     color 140ms ease;
-}
-
-.section-grow > .dropzone {
-  flex: 1;
 }
 
 .dropzone:hover:not(:disabled) {

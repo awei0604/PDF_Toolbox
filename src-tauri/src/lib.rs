@@ -18,7 +18,6 @@ pub fn run() {
             commands::system::reveal_in_explorer,
             commands::compress::inspect_pdf_files,
             commands::compress::start_compression_batch,
-            commands::compress::cancel_compression_batch,
             commands::merge_split::start_merge_job,
             commands::merge_split::start_split_job,
             commands::merge_split::cancel_task,

@@ -2,6 +2,9 @@ import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useAppStore } from "./store/useAppStore";
+import { useCompressStore } from "./store/useCompressStore";
+import { useMergeStore } from "./store/useMergeStore";
+import { useSplitStore } from "./store/useSplitStore";
 import HomePage from "./pages/HomePage";
 import CompressPage from "./pages/CompressPage";
 import MergePage from "./pages/MergePage";
@@ -19,24 +22,21 @@ export default function App() {
   const page = useAppStore((s) => s.page);
   const setPage = useAppStore((s) => s.setPage);
   const refreshHealth = useAppStore((s) => s.refreshHealth);
-  const addPdfPaths = useAppStore((s) => s.addPdfPaths);
-  const addMergePaths = useAppStore((s) => s.addMergePaths);
-  const setSplitPath = useAppStore((s) => s.setSplitPath);
-  const handleProgressEvent = useAppStore((s) => s.handleProgressEvent);
-  const handleBatchFinished = useAppStore((s) => s.handleBatchFinished);
-  const handleMergeFinished = useAppStore((s) => s.handleMergeFinished);
-  const handleSplitProgress = useAppStore((s) => s.handleSplitProgress);
-  const handleSplitFinished = useAppStore((s) => s.handleSplitFinished);
-
-  const activeBatchId = useAppStore((s) => s.activeBatchId);
-  const activeMergeJobId = useAppStore((s) => s.activeMergeJobId);
-  const activeSplitJobId = useAppStore((s) => s.activeSplitJobId);
   const health = useAppStore((s) => s.health);
+
+  const activeBatchId = useCompressStore((s) => s.activeBatchId);
+  const activeMergeJobId = useMergeStore((s) => s.activeMergeJobId);
+  const activeSplitJobId = useSplitStore((s) => s.activeSplitJobId);
 
   const [isDragging, setIsDragging] = useState(false);
 
   useEffect(() => {
-    void refreshHealth();
+    void refreshHealth().then((res) => {
+      if (res) {
+        const gsAvailable = res.engines.some((e) => e.id === "ghostscript" && e.available);
+        useCompressStore.getState().syncAvailableEngines(gsAvailable);
+      }
+    });
   }, [refreshHealth]);
 
   useEffect(() => {
@@ -50,27 +50,27 @@ export default function App() {
     async function setupListeners() {
       unlistenProgress = await listen<CompressionProgressEvent>(
         "compression-progress",
-        (event) => handleProgressEvent(event.payload),
+        (event) => useCompressStore.getState().handleProgressEvent(event.payload),
       );
 
       unlistenFinished = await listen<BatchFinishedEvent>(
         "compression-batch-finished",
-        (event) => handleBatchFinished(event.payload),
+        (event) => useCompressStore.getState().handleBatchFinished(event.payload),
       );
 
       unlistenMergeFinished = await listen<MergeFinishedEvent>(
         "merge-finished",
-        (event) => handleMergeFinished(event.payload),
+        (event) => useMergeStore.getState().handleMergeFinished(event.payload),
       );
 
       unlistenSplitProgress = await listen<SplitProgressEvent>(
         "split-progress",
-        (event) => handleSplitProgress(event.payload),
+        (event) => useSplitStore.getState().handleSplitProgress(event.payload),
       );
 
       unlistenSplitFinished = await listen<SplitFinishedEvent>(
         "split-finished",
-        (event) => handleSplitFinished(event.payload),
+        (event) => useSplitStore.getState().handleSplitFinished(event.payload),
       );
 
       unlistenDragDrop = await getCurrentWebview().onDragDropEvent((event) => {
@@ -83,18 +83,21 @@ export default function App() {
           const droppedPaths = event.payload.paths;
           if (droppedPaths.length === 0) return;
 
-          const state = useAppStore.getState();
-          if (state.page === "merge") {
-            if (!state.activeMergeJobId) {
-              void addMergePaths(droppedPaths);
+          const currentPage = useAppStore.getState().page;
+          if (currentPage === "merge") {
+            const mergeState = useMergeStore.getState();
+            if (!mergeState.activeMergeJobId) {
+              void mergeState.addMergePaths(droppedPaths);
             }
-          } else if (state.page === "split") {
-            if (!state.activeSplitJobId) {
-              void setSplitPath(droppedPaths[0]);
+          } else if (currentPage === "split") {
+            const splitState = useSplitStore.getState();
+            if (!splitState.activeSplitJobId) {
+              void splitState.setSplitPath(droppedPaths[0]);
             }
           } else {
-            if (!state.activeBatchId) {
-              void addPdfPaths(droppedPaths).then(() => {
+            const compressState = useCompressStore.getState();
+            if (!compressState.activeBatchId) {
+              void compressState.addPdfPaths(droppedPaths).then(() => {
                 if (useAppStore.getState().page === "home") {
                   setPage("compress");
                 }
@@ -115,17 +118,7 @@ export default function App() {
       unlistenSplitFinished?.();
       unlistenDragDrop?.();
     };
-  }, [
-    addMergePaths,
-    addPdfPaths,
-    handleBatchFinished,
-    handleMergeFinished,
-    handleProgressEvent,
-    handleSplitFinished,
-    handleSplitProgress,
-    setPage,
-    setSplitPath,
-  ]);
+  }, [setPage]);
 
   return (
     <div className="app-shell">

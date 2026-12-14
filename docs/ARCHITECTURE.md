@@ -45,10 +45,19 @@ PDF Toolbox 為一款本機優先（Local-First）的 Windows 10 / 11 x64 桌面
 - **統一錯誤模型 (`EngineError`)**：涵蓋執行檔缺失、版本不符、啟動失敗、非預期結束碼、任務取消與無效路徑。
 - **版本需求 (`VersionRequirement`)**：啟動前驗證引擎最低版本（如 qpdf >= 11.0.0）。
 - **取消能力 (`CancellationToken`)**：支援非同步取消並透過 `kill_on_drop(true)` 與 `child.kill()` 回收子程序。
-- **安全執行**：一律使用 `tokio::process::Command` 搭配參數陣列與 `CREATE_NO_WINDOW`，禁止拼接 Shell 指令。
+- **非阻塞管道讀取**：子程序等待 (`child.wait()`) 與 `stdout`／`stderr` 管道讀取透過 `tokio::join!` 並行執行，避免大型輸出塞滿作業系統匿名管道緩衝區而造成死結。
+- **安全執行**：一律使用 `tokio::process::Command` 搭配 `OsString` 參數陣列與 `CREATE_NO_WINDOW`，禁止拼接 Shell 指令。
 
-## 4. 檔案與處理安全規範
+## 4. 前端狀態與非同步任務協定
+
+- **模組化狀態管理 (`src/store/`)**：
+  - `useAppStore`：導覽狀態、引擎健康檢查、持久化偏好設定與本機最近任務紀錄。
+  - `useCompressStore`、`useMergeStore`、`useSplitStore`：各功能獨立工作區狀態，避免單一全域 Store 膨脹。
+- **無競態任務識別**：前端啟動背景任務前先行產生 `jobId`／`batchId` 並寫入執行狀態，再傳遞予 Rust `TaskRegistry` 註冊，確保極速完成的背景事件不會早於 `invoke` 回傳而被漏接；所有背景任務統一由 `cancel_task` 取消。
+
+## 5. 檔案與處理安全規範
 
 - 原始檔案預設只讀，不直接覆寫來源檔案。
-- 正式輸出前先寫入受控暫存檔，驗證成功後再移至目標位置；失敗或取消時清理暫存檔。
+- 正式輸出前先寫入受控暫存檔，經 `qpdf --check`（及合併／分割頁數核對）驗證成功後再移至目標位置；失敗或取消時清理暫存檔。
+- 啟用嚴格本機 WebView2 `Content-Security-Policy`（僅允許 `'self'`、Tauri IPC 與本機 PDF.js Worker），阻絕任何外部網路連線。
 - 密碼與敏感參數不寫入日誌或持久化設定。

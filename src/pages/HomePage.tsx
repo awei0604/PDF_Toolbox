@@ -3,6 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import UploadDropzone from "../components/UploadDropzone";
 import { useAppStore } from "../store/useAppStore";
+import { useCompressStore } from "../store/useCompressStore";
 import { formatBytes, formatShortTime } from "../utils/format";
 
 interface HomePageProps {
@@ -11,7 +12,7 @@ interface HomePageProps {
 
 export default function HomePage({ isDragging }: HomePageProps) {
   const setPage = useAppStore((s) => s.setPage);
-  const addPdfPaths = useAppStore((s) => s.addPdfPaths);
+  const addPdfPaths = useCompressStore((s) => s.addPdfPaths);
   const recentTasks = useAppStore((s) => s.recentTasks);
   const clearRecentTasks = useAppStore((s) => s.clearRecentTasks);
   const [revealError, setRevealError] = useState<string | null>(null);
@@ -48,7 +49,7 @@ export default function HomePage({ isDragging }: HomePageProps) {
       </header>
 
       <div className="page-body">
-        <section className={`section ${recentTasks.length === 0 ? "section-grow" : ""}`}>
+        <section className="section">
           <UploadDropzone
             title="點擊或拖放 PDF 檔案至此開始壓縮"
             hint="支援單一或多個 PDF 檔案"

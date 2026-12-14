@@ -145,6 +145,14 @@ impl QpdfAdapter {
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
 
+        let wait_and_drain = async {
+            tokio::join!(
+                child.wait(),
+                read_pipe_to_string(stdout_pipe),
+                read_pipe_to_string(stderr_pipe),
+            )
+        };
+
         tokio::select! {
             _ = cancel.cancelled() => {
                 let _ = child.kill().await;
@@ -152,14 +160,11 @@ impl QpdfAdapter {
                     engine: self.id().to_string(),
                 })
             }
-            status_res = child.wait() => {
+            (status_res, stdout, stderr) = wait_and_drain => {
                 let status = status_res.map_err(|e| EngineError::SpawnFailed {
                     engine: self.id().to_string(),
                     reason: e.to_string(),
                 })?;
-
-                let stdout = read_pipe_to_string(stdout_pipe).await;
-                let stderr = read_pipe_to_string(stderr_pipe).await;
 
                 // qpdf exit code 0 = success, 3 = success with warnings.
                 let code = status.code();

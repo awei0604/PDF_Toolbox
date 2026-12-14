@@ -205,6 +205,14 @@ impl PdfEngineAdapter for GhostscriptAdapter {
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
 
+        let wait_and_drain = async {
+            tokio::join!(
+                child.wait(),
+                read_pipe(stdout_pipe),
+                read_pipe(stderr_pipe),
+            )
+        };
+
         tokio::select! {
             _ = cancel.cancelled() => {
                 let _ = child.kill().await;
@@ -212,14 +220,11 @@ impl PdfEngineAdapter for GhostscriptAdapter {
                     engine: self.id().to_string(),
                 })
             }
-            res = child.wait() => {
+            (res, stdout, stderr) = wait_and_drain => {
                 let status = res.map_err(|e| EngineError::SpawnFailed {
                     engine: self.id().to_string(),
                     reason: e.to_string(),
                 })?;
-
-                let stdout = read_pipe(stdout_pipe).await;
-                let stderr = read_pipe(stderr_pipe).await;
 
                 if status.success() {
                     Ok(GhostscriptOutput { stdout, stderr })

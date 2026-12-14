@@ -3,6 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import UploadDropzone from "../components/UploadDropzone";
 import { useAppStore } from "../store/useAppStore";
+import { useCompressStore } from "../store/useCompressStore";
 import type { CompressionModeKey, FileJobStatus } from "../types";
 import { formatBytes, formatSavedSummary } from "../utils/format";
 
@@ -37,24 +38,25 @@ function badgeClass(status: FileJobStatus): string {
 
 export default function CompressPage({ isDragging }: CompressPageProps) {
   const health = useAppStore((s) => s.health);
-  const files = useAppStore((s) => s.files);
-  const inspectingFiles = useAppStore((s) => s.inspectingFiles);
-  const mode = useAppStore((s) => s.mode);
-  const customDpi = useAppStore((s) => s.customDpi);
-  const customJpegQuality = useAppStore((s) => s.customJpegQuality);
-  const outputDir = useAppStore((s) => s.outputDir);
-  const activeBatchId = useAppStore((s) => s.activeBatchId);
-  const batchError = useAppStore((s) => s.batchError);
+  const defaultOutputDir = useAppStore((s) => s.defaultOutputDir);
+  const files = useCompressStore((s) => s.files);
+  const inspectingFiles = useCompressStore((s) => s.inspectingFiles);
+  const mode = useCompressStore((s) => s.mode);
+  const customDpi = useCompressStore((s) => s.customDpi);
+  const customJpegQuality = useCompressStore((s) => s.customJpegQuality);
+  const outputDir = useCompressStore((s) => s.outputDir);
+  const activeBatchId = useCompressStore((s) => s.activeBatchId);
+  const batchError = useCompressStore((s) => s.batchError);
 
-  const addPdfPaths = useAppStore((s) => s.addPdfPaths);
-  const removeFile = useAppStore((s) => s.removeFile);
-  const clearFiles = useAppStore((s) => s.clearFiles);
-  const setMode = useAppStore((s) => s.setMode);
-  const setCustomDpi = useAppStore((s) => s.setCustomDpi);
-  const setCustomJpegQuality = useAppStore((s) => s.setCustomJpegQuality);
-  const setOutputDir = useAppStore((s) => s.setOutputDir);
-  const startCompression = useAppStore((s) => s.startCompression);
-  const cancelCompression = useAppStore((s) => s.cancelCompression);
+  const addPdfPaths = useCompressStore((s) => s.addPdfPaths);
+  const removeFile = useCompressStore((s) => s.removeFile);
+  const clearFiles = useCompressStore((s) => s.clearFiles);
+  const setMode = useCompressStore((s) => s.setMode);
+  const setCustomDpi = useCompressStore((s) => s.setCustomDpi);
+  const setCustomJpegQuality = useCompressStore((s) => s.setCustomJpegQuality);
+  const setOutputDir = useCompressStore((s) => s.setOutputDir);
+  const startCompression = useCompressStore((s) => s.startCompression);
+  const cancelCompression = useCompressStore((s) => s.cancelCompression);
 
   const [revealError, setRevealError] = useState<string | null>(null);
 
@@ -155,7 +157,7 @@ export default function CompressPage({ isDragging }: CompressPageProps) {
 
       <div className="page-body">
         {files.length === 0 ? (
-          <section className="section section-grow">
+          <section className="section">
             <UploadDropzone
               title="點擊或拖放 PDF 檔案至此"
               hint="支援單一或多個 PDF 檔案"
@@ -296,8 +298,11 @@ export default function CompressPage({ isDragging }: CompressPageProps) {
             <h2 className="section-title">輸出位置</h2>
           </div>
           <div className="path-bar">
-            <span className="path-text" title={outputDir ?? "與來源檔案相同資料夾"}>
-              {outputDir ?? "與來源檔案相同資料夾"}
+            <span
+              className="path-text"
+              title={outputDir ?? defaultOutputDir ?? "與來源檔案相同資料夾"}
+            >
+              {outputDir ?? defaultOutputDir ?? "與來源檔案相同資料夾"}
             </span>
             <div className="btn-group">
               <button

@@ -16,6 +16,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MergeRequest {
+    pub job_id: Option<String>,
     pub input_paths: Vec<String>,
     pub output_dir: Option<String>,
     pub output_name: Option<String>,
@@ -35,6 +36,7 @@ pub struct MergeFinishedEvent {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SplitRequest {
+    pub job_id: Option<String>,
     pub input_path: String,
     pub mode: SplitMode,
     pub output_dir: Option<String>,
@@ -100,7 +102,11 @@ pub async fn start_merge_job(
         return Err("找不到可用的 qpdf 引擎，請於設定頁檢查引擎狀態。".to_string());
     }
 
-    let job_id = uuid::Uuid::new_v4().to_string();
+    let job_id = request
+        .job_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let cancel_token = registry.register(job_id.clone());
     let job_id_for_task = job_id.clone();
 
@@ -186,7 +192,11 @@ pub async fn start_split_job(
 
     let chunks = build_split_chunks(&request.mode, total_pages)?;
 
-    let job_id = uuid::Uuid::new_v4().to_string();
+    let job_id = request
+        .job_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let cancel_token = registry.register(job_id.clone());
     let job_id_for_task = job_id.clone();
 

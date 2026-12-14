@@ -3,6 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import UploadDropzone from "../components/UploadDropzone";
 import { useAppStore } from "../store/useAppStore";
+import { useSplitStore } from "../store/useSplitStore";
 import type { SplitModeKey } from "../types";
 import { formatBytes } from "../utils/format";
 import { validateSplitInput } from "../utils/pageRange";
@@ -12,28 +13,29 @@ interface SplitPageProps {
 }
 
 export default function SplitPage({ isDragging }: SplitPageProps) {
-  const splitFile = useAppStore((s) => s.splitFile);
-  const inspectingSplit = useAppStore((s) => s.inspectingSplit);
-  const splitMode = useAppStore((s) => s.splitMode);
-  const splitRangeSpec = useAppStore((s) => s.splitRangeSpec);
-  const splitExtractSpec = useAppStore((s) => s.splitExtractSpec);
-  const splitEveryN = useAppStore((s) => s.splitEveryN);
-  const splitOutputDir = useAppStore((s) => s.splitOutputDir);
-  const activeSplitJobId = useAppStore((s) => s.activeSplitJobId);
-  const splitProgress = useAppStore((s) => s.splitProgress);
-  const splitOutputs = useAppStore((s) => s.splitOutputs);
-  const splitCancelled = useAppStore((s) => s.splitCancelled);
-  const splitError = useAppStore((s) => s.splitError);
+  const defaultOutputDir = useAppStore((s) => s.defaultOutputDir);
+  const splitFile = useSplitStore((s) => s.splitFile);
+  const inspectingSplit = useSplitStore((s) => s.inspectingSplit);
+  const splitMode = useSplitStore((s) => s.splitMode);
+  const splitRangeSpec = useSplitStore((s) => s.splitRangeSpec);
+  const splitExtractSpec = useSplitStore((s) => s.splitExtractSpec);
+  const splitEveryN = useSplitStore((s) => s.splitEveryN);
+  const splitOutputDir = useSplitStore((s) => s.splitOutputDir);
+  const activeSplitJobId = useSplitStore((s) => s.activeSplitJobId);
+  const splitProgress = useSplitStore((s) => s.splitProgress);
+  const splitOutputs = useSplitStore((s) => s.splitOutputs);
+  const splitCancelled = useSplitStore((s) => s.splitCancelled);
+  const splitError = useSplitStore((s) => s.splitError);
 
-  const setSplitPath = useAppStore((s) => s.setSplitPath);
-  const clearSplitFile = useAppStore((s) => s.clearSplitFile);
-  const setSplitMode = useAppStore((s) => s.setSplitMode);
-  const setSplitRangeSpec = useAppStore((s) => s.setSplitRangeSpec);
-  const setSplitExtractSpec = useAppStore((s) => s.setSplitExtractSpec);
-  const setSplitEveryN = useAppStore((s) => s.setSplitEveryN);
-  const setSplitOutputDir = useAppStore((s) => s.setSplitOutputDir);
-  const startSplit = useAppStore((s) => s.startSplit);
-  const cancelSplit = useAppStore((s) => s.cancelSplit);
+  const setSplitPath = useSplitStore((s) => s.setSplitPath);
+  const clearSplitFile = useSplitStore((s) => s.clearSplitFile);
+  const setSplitMode = useSplitStore((s) => s.setSplitMode);
+  const setSplitRangeSpec = useSplitStore((s) => s.setSplitRangeSpec);
+  const setSplitExtractSpec = useSplitStore((s) => s.setSplitExtractSpec);
+  const setSplitEveryN = useSplitStore((s) => s.setSplitEveryN);
+  const setSplitOutputDir = useSplitStore((s) => s.setSplitOutputDir);
+  const startSplit = useSplitStore((s) => s.startSplit);
+  const cancelSplit = useSplitStore((s) => s.cancelSplit);
 
   const [revealError, setRevealError] = useState<string | null>(null);
 
@@ -135,7 +137,7 @@ export default function SplitPage({ isDragging }: SplitPageProps) {
 
       <div className="page-body">
         {!splitFile ? (
-          <section className="section section-grow">
+          <section className="section">
             <UploadDropzone
               title="點擊或拖放單一 PDF 檔案至此"
               hint="選擇要進行分割或擷取頁面的文件"
@@ -255,8 +257,11 @@ export default function SplitPage({ isDragging }: SplitPageProps) {
             <h2 className="section-title">輸出位置</h2>
           </div>
           <div className="path-bar">
-            <span className="path-text" title={splitOutputDir ?? "與來源檔案相同資料夾"}>
-              {splitOutputDir ?? "與來源檔案相同資料夾"}
+            <span
+              className="path-text"
+              title={splitOutputDir ?? defaultOutputDir ?? "與來源檔案相同資料夾"}
+            >
+              {splitOutputDir ?? defaultOutputDir ?? "與來源檔案相同資料夾"}
             </span>
             <div className="btn-group">
               <button

@@ -43,6 +43,7 @@ pub struct CompressionItemRequest {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompressionBatchRequest {
+    pub batch_id: Option<String>,
     pub items: Vec<CompressionItemRequest>,
     pub mode: CompressionMode,
     pub output_dir: Option<String>,
@@ -187,7 +188,11 @@ pub async fn start_compression_batch(
         }
     }
 
-    let batch_id = uuid::Uuid::new_v4().to_string();
+    let batch_id = request
+        .batch_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let cancel_token = registry.register(batch_id.clone());
     let batch_id_for_task = batch_id.clone();
 
@@ -196,11 +201,6 @@ pub async fn start_compression_batch(
     });
 
     Ok(batch_id)
-}
-
-#[tauri::command]
-pub fn cancel_compression_batch(registry: State<'_, TaskRegistry>, batch_id: String) -> bool {
-    registry.cancel(&batch_id)
 }
 
 async fn run_batch(
