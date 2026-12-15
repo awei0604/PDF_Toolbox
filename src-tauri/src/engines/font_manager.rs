@@ -107,7 +107,61 @@ fn read_u32_be(data: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-/// Parses an SFNT (.ttf / .otf) byte buffer. Does not support .ttc collections directly.
+/// Extracts face 0 from a TrueType Collection (.ttc) into a standalone valid .ttf byte buffer.
+pub fn extract_ttf_from_ttc(data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.len() < 16 || &data[0..4] != b"ttcf" {
+        return Err("不是有效的 .ttc 字型集合。".to_string());
+    }
+    let num_fonts = read_u32_be(data, 8).unwrap_or(0);
+    if num_fonts == 0 {
+        return Err(".ttc 字型集合內沒有任何字型。".to_string());
+    }
+    let face_off = read_u32_be(data, 12).ok_or("無法讀取 .ttc 字型偏移。")? as usize;
+    if face_off + 12 > data.len() {
+        return Err(".ttc 字型偏移超出範圍。".to_string());
+    }
+    let sfnt_ver = read_u32_be(data, face_off).ok_or("無法讀取字型標頭。")?;
+    if sfnt_ver != 0x0001_0000 && sfnt_ver != 0x7472_7565 {
+        return Err("此 .ttc 內含非 TrueType 輪廓，無法直接嵌入。".to_string());
+    }
+    let num_tables = read_u16_be(data, face_off + 4).unwrap_or(0) as usize;
+    if num_tables == 0 || face_off + 12 + num_tables * 16 > data.len() {
+        return Err(".ttc 資料表目錄不完整。".to_string());
+    }
+
+    let header_size = 12 + num_tables * 16;
+    let mut out = Vec::with_capacity(header_size + 65536);
+    // Copy 12-byte offset table
+    out.extend_from_slice(&data[face_off..face_off + 12]);
+    // Reserve table records
+    out.resize(header_size, 0);
+
+    for i in 0..num_tables {
+        let rec_in = face_off + 12 + i * 16;
+        let rec_out = 12 + i * 16;
+        let tag = &data[rec_in..rec_in + 4];
+        let checksum = &data[rec_in + 4..rec_in + 8];
+        let old_off = read_u32_be(data, rec_in + 8).unwrap_or(0) as usize;
+        let length = read_u32_be(data, rec_in + 12).unwrap_or(0) as usize;
+        if old_off + length > data.len() {
+            return Err(".ttc 資料表內容超出檔案範圍。".to_string());
+        }
+        // 4-byte align table data
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+        let new_off = out.len() as u32;
+        out.extend_from_slice(&data[old_off..old_off + length]);
+
+        out[rec_out..rec_out + 4].copy_from_slice(tag);
+        out[rec_out + 4..rec_out + 8].copy_from_slice(checksum);
+        out[rec_out + 8..rec_out + 12].copy_from_slice(&new_off.to_be_bytes());
+        out[rec_out + 12..rec_out + 16].copy_from_slice(&(length as u32).to_be_bytes());
+    }
+    Ok(out)
+}
+
+/// Parses an SFNT (.ttf / .otf) byte buffer.
 pub fn parse_sfnt(data: &[u8]) -> Result<ParsedSfnt, String> {
     if data.len() < 12 {
         return Err("字型檔案過小或格式不正確。".to_string());
@@ -140,6 +194,12 @@ pub fn parse_sfnt(data: &[u8]) -> Result<ParsedSfnt, String> {
         if offset + length <= data.len() {
             tables.insert(tag, (offset, length));
         }
+    }
+
+    // Reject OpenType Variable Fonts (fvar table) for PDF CIDFontType2 embedding
+    // because standard PDF readers cannot render raw variable font outlines properly.
+    if tables.contains_key(b"fvar") {
+        return Err("不支援可變字型 (Variable Font) 嵌入 PDF。".to_string());
     }
 
     // 1. head table
@@ -232,10 +292,13 @@ pub fn parse_sfnt(data: &[u8]) -> Result<ParsedSfnt, String> {
         vec![units_per_em / 2]
     };
 
-    // Check CJK support (common Traditional Chinese / Japanese characters: 中, 文, 的, あ)
-    let supports_cjk = cmap.contains_key(&('中' as u32))
-        || cmap.contains_key(&('文' as u32))
-        || cmap.contains_key(&('あ' as u32));
+    // Check full Traditional Chinese + ASCII support so Korean/Ext-only fonts are not misclassified
+    let supports_cjk = cmap.contains_key(&('繁' as u32))
+        && cmap.contains_key(&('體' as u32))
+        && cmap.contains_key(&('中' as u32))
+        && cmap.contains_key(&('文' as u32))
+        && cmap.contains_key(&('A' as u32))
+        && cmap.contains_key(&('0' as u32));
 
     Ok(ParsedSfnt {
         family,
@@ -518,18 +581,26 @@ fn scan_font_directory(dir: &Path, source: FontSource, out: &mut BTreeMap<String
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_default();
-        if ext != "ttf" && ext != "otf" {
+        if ext != "ttf" && ext != "otf" && ext != "ttc" {
             continue;
         }
-        // Only inspect reasonable-sized font files (< 32 MiB)
+        // Only inspect reasonable-sized font files (< 48 MiB)
         let Ok(meta) = entry.metadata() else {
             continue;
         };
-        if meta.len() > 32 * 1024 * 1024 {
+        if meta.len() > 48 * 1024 * 1024 {
             continue;
         }
-        let Ok(bytes) = fs::read(&path) else {
+        let Ok(raw_bytes) = fs::read(&path) else {
             continue;
+        };
+        let bytes = if ext == "ttc" {
+            match extract_ttf_from_ttc(&raw_bytes) {
+                Ok(b) => b,
+                Err(_) => continue,
+            }
+        } else {
+            raw_bytes
         };
         let Ok(parsed) = parse_sfnt(&bytes) else {
             continue;
@@ -625,9 +696,14 @@ pub fn import_user_font(source_path: &Path) -> Result<FontInfo, String> {
     })
 }
 
-/// Loads and parses a font file from disk.
+/// Loads and parses a font file from disk (automatically extracting face 0 for .ttc collections).
 pub fn load_font_bytes_and_parse(path: &Path) -> Result<(Vec<u8>, ParsedSfnt), String> {
-    let bytes = fs::read(path).map_err(|e| format!("無法讀取字型檔案：{e}"))?;
+    let raw_bytes = fs::read(path).map_err(|e| format!("無法讀取字型檔案：{e}"))?;
+    let bytes = if raw_bytes.len() >= 4 && &raw_bytes[0..4] == b"ttcf" {
+        extract_ttf_from_ttc(&raw_bytes)?
+    } else {
+        raw_bytes
+    };
     let parsed = parse_sfnt(&bytes)?;
     if !parsed.embedding_allowed {
         return Err(parsed.embedding_note.unwrap_or_else(|| {

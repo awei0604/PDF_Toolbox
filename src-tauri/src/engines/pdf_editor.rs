@@ -937,7 +937,10 @@ fn apply_edits_to_lopdf(
                 let chosen_fp = te
                     .font_path
                     .clone()
-                    .filter(|p| p.to_ascii_lowercase().ends_with(".ttf"))
+                    .filter(|p| {
+                        let lower = p.to_ascii_lowercase();
+                        lower.ends_with(".ttf") || lower.ends_with(".ttc")
+                    })
                     .or_else(fallback_ttf);
 
                 if let Some(fp) = chosen_fp.as_deref() {
@@ -2273,7 +2276,7 @@ mod tests {
                 op_indices: page_objs.text_runs[0].op_indices.clone(),
                 x: page_objs.text_runs[0].x,
                 y: page_objs.text_runs[0].y,
-                new_text: "Updated Native Text".to_string(),
+                new_text: "繁體中文測試 Updated Text".to_string(),
                 font_path: None,
                 font_size: 14.0,
                 matrix_scale: 1.0,
@@ -2333,8 +2336,8 @@ mod tests {
         let edited_objs = inspect_editor_page(&out, 1).await.unwrap();
         let all_texts: Vec<&str> = edited_objs.text_runs.iter().map(|t| t.text.as_str()).collect();
         assert!(
-            all_texts.contains(&"Updated Native Text"),
-            "expected 'Updated Native Text', got: {:?}",
+            all_texts.contains(&"繁體中文測試 Updated Text"),
+            "expected '繁體中文測試 Updated Text', got: {:?}",
             all_texts
         );
         assert!(all_texts.contains(&"Added Box"));
