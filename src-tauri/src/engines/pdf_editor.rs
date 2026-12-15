@@ -85,6 +85,10 @@ pub struct NativeTextEdit {
     pub op_index: usize,
     #[serde(default)]
     pub op_indices: Vec<usize>,
+    #[serde(default)]
+    pub x: f32,
+    #[serde(default)]
+    pub y: f32,
     pub new_text: String,
     pub font_path: Option<String>,
     pub font_size: f32,
@@ -854,27 +858,22 @@ fn apply_edits_to_lopdf(
             });
 
             let mut new_ops: Vec<Operation> = Vec::with_capacity(content.operations.len() + 32);
-            let has_appended_overlays = page_added_shapes.is_some()
+            let has_replacement_texts = page_text_edits
+                .is_some_and(|m| m.values().any(|te| !te.deleted && !te.new_text.is_empty()));
+            let has_appended_overlays = has_replacement_texts
+                || page_added_shapes.is_some()
                 || page_added_images.is_some()
                 || page_added_texts.is_some();
             if has_appended_overlays {
-                // Isolate existing page content stream graphics state (CTM, colors, etc.)
-                // so appended images/shapes/texts always draw in clean identity PDF coordinates.
+                // Isolate existing page content stream graphics state (CTM, colors, Tc/Tw/Tz)
+                // so replacement native texts and appended images/shapes/texts always draw
+                // in clean identity PDF user-space coordinates without corrupting original text.
                 new_ops.push(Operation::new("q", vec![]));
             }
 
-            // Track active Tf & rg in the original stream so native text edits restore state
-            // and never corrupt subsequent text operators on the page.
-            let mut active_font_op: Option<Operation> = None;
-            let mut active_rg_op: Option<Operation> = None;
+            let mut deferred_native_texts: Vec<&NativeTextEdit> = Vec::new();
 
             for (op_index, op) in content.operations.into_iter().enumerate() {
-                if op.operator == "Tf" {
-                    active_font_op = Some(op.clone());
-                } else if op.operator == "rg" || op.operator == "g" || op.operator == "k" {
-                    active_rg_op = Some(op.clone());
-                }
-
                 // Omit secondary operators that belonged to a merged line edit
                 if text_omit_ops_by_page
                     .get(&page_num)
@@ -882,78 +881,12 @@ fn apply_edits_to_lopdf(
                 {
                     continue;
                 }
-                // 1. Native text operator edit or deletion
+                // 1. Native text operator edit or deletion:
+                //    Remove the original text-showing operator from the stream cleanly.
+                //    If modified (not deleted), queue it to be drawn in clean identity CTM below.
                 if let Some(te) = page_text_edits.and_then(|m| m.get(&op_index)) {
-                    if te.deleted {
-                        // True native deletion: omit the text-showing operator from the content stream
-                        continue;
-                    }
-                    let (r, g, b) = parse_hex_color(&te.color);
-                    let needs_unicode = !te.new_text.is_ascii() || te.font_path.is_some();
-
-                    if needs_unicode {
-                        // Resolve font path; auto-fallback to an available Windows CJK font if needed
-                        let resolved_font_path = te.font_path.clone().or_else(|| {
-                            list_available_fonts()
-                                .into_iter()
-                                .find(|f| f.embedding_allowed && f.supports_cjk)
-                                .map(|f| f.path)
-                        });
-                        if let Some(fp) = resolved_font_path.as_deref() {
-                            let (res_name, parsed) = ensure_page_embedded_font(
-                                &mut doc,
-                                page_id,
-                                fp,
-                                &mut font_cache,
-                                &mut embedded_font_ids,
-                            )?;
-                            let missing = parsed.missing_chars(&te.new_text);
-                            if !missing.is_empty() {
-                                warnings.push(format!(
-                                    "第 {page_num} 頁修改文字時，字型「{}」缺少部分字元（例如：{}）。",
-                                    parsed.family,
-                                    missing.iter().take(3).collect::<String>()
-                                ));
-                            }
-                            let gid_bytes = encode_text_as_gid_bytes(&te.new_text, &parsed);
-                            let raw_tf_size = te.font_size / te.matrix_scale.max(0.01);
-                            new_ops.push(Operation::new(
-                                "rg",
-                                vec![Object::Real(r), Object::Real(g), Object::Real(b)],
-                            ));
-                            new_ops.push(Operation::new(
-                                "Tf",
-                                vec![Object::Name(res_name.into_bytes()), Object::Real(raw_tf_size)],
-                            ));
-                            new_ops.push(Operation::new(
-                                "Tj",
-                                vec![Object::String(gid_bytes, StringFormat::Hexadecimal)],
-                            ));
-                            // Restore previous font & color so subsequent text runs are unaffected
-                            if let Some(ref prev_f) = active_font_op {
-                                new_ops.push(prev_f.clone());
-                            }
-                            if let Some(ref prev_c) = active_rg_op {
-                                new_ops.push(prev_c.clone());
-                            }
-                            continue;
-                        }
-                    }
-
-                    // Pure ASCII in-place replacement (preserves existing font if no font_path specified)
-                    new_ops.push(Operation::new(
-                        "rg",
-                        vec![Object::Real(r), Object::Real(g), Object::Real(b)],
-                    ));
-                    new_ops.push(Operation::new(
-                        "Tj",
-                        vec![Object::String(
-                            te.new_text.as_bytes().to_vec(),
-                            StringFormat::Literal,
-                        )],
-                    ));
-                    if let Some(ref prev_c) = active_rg_op {
-                        new_ops.push(prev_c.clone());
+                    if !te.deleted && !te.new_text.is_empty() {
+                        deferred_native_texts.push(te);
                     }
                     continue;
                 }
@@ -987,6 +920,105 @@ fn apply_edits_to_lopdf(
             if has_appended_overlays {
                 // Close the original content stream's graphics state so appended objects start in identity CTM
                 new_ops.push(Operation::new("Q", vec![]));
+            }
+
+            // 2.5 Draw modified native text runs in clean identity CTM with verified TrueType (.ttf) font
+            for te in deferred_native_texts {
+                let (r, g, b) = parse_hex_color(&te.color);
+                // Prefer user-selected TTF font; otherwise pick an available Windows TrueType CJK font
+                let fallback_ttf = || {
+                    let fonts = list_available_fonts();
+                    fonts
+                        .iter()
+                        .find(|f| f.format == "ttf" && f.embedding_allowed && f.supports_cjk)
+                        .or_else(|| fonts.iter().find(|f| f.format == "ttf" && f.embedding_allowed))
+                        .map(|f| f.path.clone())
+                };
+                let chosen_fp = te
+                    .font_path
+                    .clone()
+                    .filter(|p| p.to_ascii_lowercase().ends_with(".ttf"))
+                    .or_else(fallback_ttf);
+
+                if let Some(fp) = chosen_fp.as_deref() {
+                    let (res_name, parsed) = ensure_page_embedded_font(
+                        &mut doc,
+                        page_id,
+                        fp,
+                        &mut font_cache,
+                        &mut embedded_font_ids,
+                    )?;
+                    let missing = parsed.missing_chars(&te.new_text);
+                    if !missing.is_empty() {
+                        warnings.push(format!(
+                            "第 {page_num} 頁修改文字時，字型「{}」缺少部分字元（例如：{}）。",
+                            parsed.family,
+                            missing.iter().take(3).collect::<String>()
+                        ));
+                    }
+                    let gid_bytes = encode_text_as_gid_bytes(&te.new_text, &parsed);
+                    let baseline_y = te.y + te.font_size * 0.22;
+                    new_ops.push(Operation::new("q", vec![]));
+                    new_ops.push(Operation::new(
+                        "rg",
+                        vec![Object::Real(r), Object::Real(g), Object::Real(b)],
+                    ));
+                    new_ops.push(Operation::new("BT", vec![]));
+                    new_ops.push(Operation::new(
+                        "Tf",
+                        vec![Object::Name(res_name.into_bytes()), Object::Real(te.font_size)],
+                    ));
+                    new_ops.push(Operation::new(
+                        "Tm",
+                        vec![
+                            Object::Real(1.0),
+                            Object::Real(0.0),
+                            Object::Real(0.0),
+                            Object::Real(1.0),
+                            Object::Real(te.x),
+                            Object::Real(baseline_y),
+                        ],
+                    ));
+                    new_ops.push(Operation::new(
+                        "Tj",
+                        vec![Object::String(gid_bytes, StringFormat::Hexadecimal)],
+                    ));
+                    new_ops.push(Operation::new("ET", vec![]));
+                    new_ops.push(Operation::new("Q", vec![]));
+                } else {
+                    let res_name = ensure_page_helvetica(&mut doc, page_id)?;
+                    let baseline_y = te.y + te.font_size * 0.22;
+                    new_ops.push(Operation::new("q", vec![]));
+                    new_ops.push(Operation::new(
+                        "rg",
+                        vec![Object::Real(r), Object::Real(g), Object::Real(b)],
+                    ));
+                    new_ops.push(Operation::new("BT", vec![]));
+                    new_ops.push(Operation::new(
+                        "Tf",
+                        vec![Object::Name(res_name.into_bytes()), Object::Real(te.font_size)],
+                    ));
+                    new_ops.push(Operation::new(
+                        "Tm",
+                        vec![
+                            Object::Real(1.0),
+                            Object::Real(0.0),
+                            Object::Real(0.0),
+                            Object::Real(1.0),
+                            Object::Real(te.x),
+                            Object::Real(baseline_y),
+                        ],
+                    ));
+                    new_ops.push(Operation::new(
+                        "Tj",
+                        vec![Object::String(
+                            te.new_text.as_bytes().to_vec(),
+                            StringFormat::Literal,
+                        )],
+                    ));
+                    new_ops.push(Operation::new("ET", vec![]));
+                    new_ops.push(Operation::new("Q", vec![]));
+                }
             }
 
             // 3. Append added vector shapes
@@ -1526,14 +1558,11 @@ fn ensure_page_embedded_font(
         descriptor.set(font_file_key, Object::Reference(font_stream_id));
         let descriptor_id = doc.add_object(Object::Dictionary(descriptor));
 
-        // Build /ToUnicode CMap mapping GID -> Unicode
+        // Build /ToUnicode CMap mapping GID -> Unicode (uncompressed for maximum reader compatibility)
         let tounicode_bytes = build_tounicode_cmap(&parsed);
-        let mut tu_enc = ZlibEncoder::new(Vec::new(), Compression::default());
-        let _ = tu_enc.write_all(&tounicode_bytes);
-        let tu_compressed = tu_enc.finish().unwrap_or(tounicode_bytes);
         let tounicode_id = doc.add_object(Object::Stream(Stream::new(
-            dictionary! { "Filter" => "FlateDecode" },
-            tu_compressed,
+            dictionary! {},
+            tounicode_bytes,
         )));
 
         // Build /W array for common glyphs (ASCII + CJK mapped glyphs)
@@ -1795,11 +1824,19 @@ fn resolve_array<'a>(doc: &'a Document, obj: &'a Object) -> Option<&'a Vec<Objec
 
 fn resolve_page_fonts(doc: &Document, page_id: ObjectId) -> HashMap<String, PdfFontMeta> {
     let mut out = HashMap::new();
-    let Ok((res_opt, _)) = doc.get_page_resources(page_id) else {
+    let Ok((res_opt, res_ids)) = doc.get_page_resources(page_id) else {
         return out;
     };
-    let Some(res_dict) = res_opt else {
-        return out;
+    let res_dict = match res_opt {
+        Some(d) => d,
+        None => match res_ids
+            .first()
+            .and_then(|id| doc.get_object(*id).ok())
+            .and_then(|o| o.as_dict().ok())
+        {
+            Some(d) => d,
+            None => return out,
+        },
     };
     let Ok(font_obj) = res_dict.get(b"Font") else {
         return out;
@@ -2076,11 +2113,19 @@ fn decode_pdf_bytes(bytes: &[u8], font_meta: Option<&PdfFontMeta>) -> String {
 
 fn resolve_page_image_xobjects(doc: &Document, page_id: ObjectId) -> HashMap<String, (u32, u32)> {
     let mut out = HashMap::new();
-    let Ok((res_opt, _)) = doc.get_page_resources(page_id) else {
+    let Ok((res_opt, res_ids)) = doc.get_page_resources(page_id) else {
         return out;
     };
-    let Some(res_dict) = res_opt else {
-        return out;
+    let res_dict = match res_opt {
+        Some(d) => d,
+        None => match res_ids
+            .first()
+            .and_then(|id| doc.get_object(*id).ok())
+            .and_then(|o| o.as_dict().ok())
+        {
+            Some(d) => d,
+            None => return out,
+        },
     };
     let Ok(xobj_entry) = res_dict.get(b"XObject") else {
         return out;
@@ -2226,6 +2271,8 @@ mod tests {
                 page_number: 1,
                 op_index: page_objs.text_runs[0].op_index,
                 op_indices: page_objs.text_runs[0].op_indices.clone(),
+                x: page_objs.text_runs[0].x,
+                y: page_objs.text_runs[0].y,
                 new_text: "Updated Native Text".to_string(),
                 font_path: None,
                 font_size: 14.0,
@@ -2285,7 +2332,11 @@ mod tests {
         // Verify edited PDF actually contains updated native text and added text
         let edited_objs = inspect_editor_page(&out, 1).await.unwrap();
         let all_texts: Vec<&str> = edited_objs.text_runs.iter().map(|t| t.text.as_str()).collect();
-        assert!(all_texts.contains(&"Updated Native Text"));
+        assert!(
+            all_texts.contains(&"Updated Native Text"),
+            "expected 'Updated Native Text', got: {:?}",
+            all_texts
+        );
         assert!(all_texts.contains(&"Added Box"));
         assert!(!all_texts.contains(&"Hello World"));
 

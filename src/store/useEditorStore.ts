@@ -82,6 +82,8 @@ export interface NativeTextEdit {
   pageNumber: number;
   opIndex: number;
   opIndices: number[];
+  x: number;
+  y: number;
   newText: string;
   fontPath: string | null;
   fontSize: number;
@@ -528,6 +530,8 @@ export const useEditorStore = create<EditorState>((set, get) => {
           pageNumber: run.pageNumber,
           opIndex: run.opIndex,
           opIndices: run.opIndices,
+          x: run.x,
+          y: run.y,
           newText: run.text,
           fontPath: null,
           fontSize: run.fontSize,
@@ -550,6 +554,8 @@ export const useEditorStore = create<EditorState>((set, get) => {
           pageNumber: run.pageNumber,
           opIndex: run.opIndex,
           opIndices: run.opIndices,
+          x: run.x,
+          y: run.y,
           newText: "",
           fontPath: null,
           fontSize: run.fontSize,
