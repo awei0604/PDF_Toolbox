@@ -61,55 +61,99 @@ class TauriPdfRangeTransport extends pdfjsLib.PDFDataRangeTransport {
 }
 
 interface CachedEntry {
-  task: PDFDocumentLoadingTask;
-  transport: TauriPdfRangeTransport;
+  abortInit: AbortController;
+  task: PDFDocumentLoadingTask | null;
+  transport: TauriPdfRangeTransport | null;
   promise: Promise<PDFDocumentProxy>;
+  released: boolean;
 }
 
 const docCache = new Map<string, CachedEntry>();
 
-export async function acquirePdfDocument(
+export function acquirePdfDocument(
   docId: string,
   sizeBytes: number,
 ): Promise<PDFDocumentProxy> {
   const existing = docCache.get(docId);
-  if (existing) {
+  if (existing && !existing.released) {
     return existing.promise;
   }
 
-  const url = buildPreviewUrl(docId);
-  const firstEnd = Math.min(sizeBytes - 1, RANGE_CHUNK_SIZE - 1);
   const abortInit = new AbortController();
-  const initialChunk = await fetchByteSlice(url, 0, Math.max(0, firstEnd), abortInit.signal);
+  const entry: CachedEntry = {
+    abortInit,
+    task: null,
+    transport: null,
+    promise: Promise.resolve(null as unknown as PDFDocumentProxy),
+    released: false,
+  };
 
-  const transport = new TauriPdfRangeTransport(url, sizeBytes, initialChunk);
-  const task = pdfjsLib.getDocument({
-    range: transport,
-    length: sizeBytes,
-    rangeChunkSize: RANGE_CHUNK_SIZE,
-    disableStream: true,
-    disableAutoFetch: true,
-  });
+  entry.promise = (async () => {
+    const url = buildPreviewUrl(docId);
+    const firstEnd = Math.min(sizeBytes - 1, RANGE_CHUNK_SIZE - 1);
+    const initialChunk = await fetchByteSlice(
+      url,
+      0,
+      Math.max(0, firstEnd),
+      abortInit.signal,
+    );
 
-  const promise = task.promise.catch((err) => {
-    docCache.delete(docId);
-    transport.abort();
+    if (entry.released) {
+      throw new Error("Document cancelled during load");
+    }
+
+    const transport = new TauriPdfRangeTransport(url, sizeBytes, initialChunk);
+    const task = pdfjsLib.getDocument({
+      range: transport,
+      length: sizeBytes,
+      rangeChunkSize: RANGE_CHUNK_SIZE,
+      disableStream: true,
+      disableAutoFetch: true,
+    });
+
+    entry.transport = transport;
+    entry.task = task;
+
+    try {
+      const doc = await task.promise;
+      if (entry.released) {
+        transport.abort();
+        await task.destroy().catch(() => {});
+        throw new Error("Document cancelled during load");
+      }
+      return doc;
+    } catch (err) {
+      if (docCache.get(docId) === entry) {
+        docCache.delete(docId);
+      }
+      transport.abort();
+      throw err;
+    }
+  })().catch((err) => {
+    if (docCache.get(docId) === entry) {
+      docCache.delete(docId);
+    }
     throw err;
   });
 
-  docCache.set(docId, { task, transport, promise });
-  return promise;
+  // Register synchronously BEFORE any await so concurrent callers share one single task.
+  docCache.set(docId, entry);
+  return entry.promise;
 }
 
 export async function releasePdfDocument(docId: string): Promise<void> {
   const entry = docCache.get(docId);
   if (!entry) return;
   docCache.delete(docId);
-  entry.transport.abort();
-  try {
-    await entry.task.destroy();
-  } catch {
-    // Ignore destroy errors during teardown.
+  entry.released = true;
+  entry.abortInit.abort();
+  entry.transport?.abort();
+  if (entry.task) {
+    try {
+      await entry.task.destroy();
+    } catch {
+      // Ignore destroy errors during teardown.
+    }
   }
 }
 

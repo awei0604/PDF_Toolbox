@@ -47,6 +47,6 @@ Licensed under the Apache License, Version 2.0.
 
 ## 4. 授權合規備忘
 
-1. 正式發行 Windows 安裝包時，須一併隨附 Apache-2.0 與 MIT 相關版權聲明文件。
+1. 正式發行 Windows 安裝包已隨附根目錄 [THIRD_PARTY_NOTICES.txt](../THIRD_PARTY_NOTICES.txt)，包含 Apache-2.0 與 MIT 相關版權聲明文件。
 2. `tools/qpdf/qpdf-12.4.3-msvc64` 目錄內含 MSVC Runtime DLL（`vcruntime140.dll`、`msvcp140.dll` 等），為官方 `qpdf-12.4.3-msvc64.zip` 發行壓縮檔內建之相依檔案。
 3. 未取得明確商業授權前，禁止將 Ghostscript 二進位檔納入發行安裝包。

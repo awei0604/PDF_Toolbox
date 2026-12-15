@@ -167,46 +167,39 @@ export const useSplitStore = create<SplitState>((set, get) => ({
   },
 
   handleSplitProgress: (event) => {
-    set((state) => {
-      if (state.activeSplitJobId && state.activeSplitJobId !== event.jobId) {
-        return state;
-      }
-      return {
-        splitProgress: {
-          completed: event.completed,
-          total: event.total,
-          currentLabel: event.currentLabel,
-        },
-      };
+    if (get().activeSplitJobId !== event.jobId) return;
+    set({
+      splitProgress: {
+        completed: event.completed,
+        total: event.total,
+        currentLabel: event.currentLabel,
+      },
     });
   },
 
   handleSplitFinished: (event) => {
-    set((state) => {
-      if (state.activeSplitJobId && state.activeSplitJobId !== event.jobId) {
-        return state;
-      }
+    const state = get();
+    if (state.activeSplitJobId !== event.jobId) return;
 
-      const firstOk = event.outputs.find((o) => o.outputPath !== null);
-      if (firstOk && firstOk.outputPath && state.splitFile) {
-        const okCount = event.outputs.filter((o) => o.outputPath !== null).length;
-        useAppStore.getState().recordRecentTask({
-          id: event.jobId,
-          timestamp: new Date().toISOString(),
-          tool: "split",
-          fileName: state.splitFile.name,
-          detail: `分割 · 輸出 ${okCount} 個檔案`,
-          outputPath: firstOk.outputPath,
-        });
-      }
+    const firstOk = event.outputs.find((o) => o.outputPath !== null);
+    if (firstOk && firstOk.outputPath && state.splitFile) {
+      const okCount = event.outputs.filter((o) => o.outputPath !== null).length;
+      useAppStore.getState().recordRecentTask({
+        id: event.jobId,
+        timestamp: new Date().toISOString(),
+        tool: "split",
+        fileName: state.splitFile.name,
+        detail: `分割 · 輸出 ${okCount} 個檔案`,
+        outputPath: firstOk.outputPath,
+      });
+    }
 
-      return {
-        activeSplitJobId: null,
-        splitProgress: null,
-        splitOutputs: event.outputs,
-        splitCancelled: event.cancelled,
-        splitError: event.error,
-      };
+    set({
+      activeSplitJobId: null,
+      splitProgress: null,
+      splitOutputs: event.outputs,
+      splitCancelled: event.cancelled,
+      splitError: event.error,
     });
   },
 }));

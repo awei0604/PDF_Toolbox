@@ -194,47 +194,47 @@ export const useCompressStore = create<CompressState>((set, get) => ({
   },
 
   handleProgressEvent: (event) => {
-    set((state) => {
-      if (state.activeBatchId && event.batchId !== state.activeBatchId) {
-        return state;
-      }
+    const state = get();
+    if (state.activeBatchId !== event.batchId) return;
 
-      const nextFiles = state.files.map((f) => {
-        if (f.id !== event.itemId) return f;
+    const target = state.files.find((f) => f.id === event.itemId);
+    if (!target) return;
 
-        if (
-          event.status === "success" &&
-          event.outputBytes !== null &&
-          event.outputPath !== null &&
-          event.reduced !== null
-        ) {
-          useAppStore.getState().recordRecentTask({
-            id: `${event.batchId}-${f.id}`,
-            timestamp: new Date().toISOString(),
-            tool: "compress",
-            fileName: f.name,
-            originalBytes: event.originalBytes,
-            outputBytes: event.outputBytes,
-            reduced: event.reduced,
-            outputPath: event.outputPath,
-          });
-        }
-
-        return {
-          ...f,
-          status: event.status,
-          stage: event.stage,
-          outputBytes: event.outputBytes,
-          savedBytes: event.savedBytes,
-          savedPercent: event.savedPercent,
-          reduced: event.reduced,
-          outputPath: event.outputPath,
-          error: event.error,
-        };
+    if (
+      event.status === "success" &&
+      event.outputBytes !== null &&
+      event.outputPath !== null &&
+      event.reduced !== null
+    ) {
+      useAppStore.getState().recordRecentTask({
+        id: `${event.batchId}-${target.id}`,
+        timestamp: new Date().toISOString(),
+        tool: "compress",
+        fileName: target.name,
+        originalBytes: event.originalBytes,
+        outputBytes: event.outputBytes,
+        reduced: event.reduced,
+        outputPath: event.outputPath,
       });
+    }
 
-      return { files: nextFiles };
-    });
+    set((prev) => ({
+      files: prev.files.map((f) =>
+        f.id === event.itemId
+          ? {
+              ...f,
+              status: event.status,
+              stage: event.stage,
+              outputBytes: event.outputBytes,
+              savedBytes: event.savedBytes,
+              savedPercent: event.savedPercent,
+              reduced: event.reduced,
+              outputPath: event.outputPath,
+              error: event.error,
+            }
+          : f,
+      ),
+    }));
   },
 
   handleBatchFinished: (event) => {

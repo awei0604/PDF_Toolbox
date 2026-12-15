@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import UploadDropzone from "../components/UploadDropzone";
@@ -74,6 +74,34 @@ export default function ConvertPage({ isDragging }: ConvertPageProps) {
   const cancelActiveConversion = useConvertStore((s) => s.cancelActiveConversion);
 
   const [revealError, setRevealError] = useState<string | null>(null);
+  const [dpiDraft, setDpiDraft] = useState(String(dpi));
+  const [qualityDraft, setQualityDraft] = useState(String(jpgQuality));
+
+  useEffect(() => {
+    setDpiDraft(String(dpi));
+  }, [dpi]);
+
+  useEffect(() => {
+    setQualityDraft(String(jpgQuality));
+  }, [jpgQuality]);
+
+  function commitDpiDraft() {
+    const parsed = Number.parseInt(dpiDraft, 10);
+    const clamped = Number.isFinite(parsed)
+      ? Math.min(300, Math.max(72, parsed))
+      : dpi;
+    setDpi(clamped);
+    setDpiDraft(String(clamped));
+  }
+
+  function commitQualityDraft() {
+    const parsed = Number.parseInt(qualityDraft, 10);
+    const clamped = Number.isFinite(parsed)
+      ? Math.min(100, Math.max(30, parsed))
+      : jpgQuality;
+    setJpgQuality(clamped);
+    setQualityDraft(String(clamped));
+  }
 
   const isRunning = isRunningLocal || activeRustJobId !== null;
   const effectiveDirText = outputDir ?? defaultOutputDir ?? "與來源檔案相同資料夾";
@@ -379,9 +407,20 @@ export default function ConvertPage({ isDragging }: ConvertPageProps) {
                   className="input-number"
                   min={72}
                   max={300}
-                  value={dpi}
+                  value={dpiDraft}
                   disabled={isRunning}
-                  onChange={(e) => setDpi(Number(e.target.value) || 150)}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setDpiDraft(raw);
+                    const parsed = Number.parseInt(raw, 10);
+                    if (Number.isFinite(parsed) && parsed >= 72 && parsed <= 300) {
+                      setDpi(parsed);
+                    }
+                  }}
+                  onBlur={commitDpiDraft}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") commitDpiDraft();
+                  }}
                 />
               </label>
 
@@ -407,9 +446,20 @@ export default function ConvertPage({ isDragging }: ConvertPageProps) {
                     className="input-number"
                     min={30}
                     max={100}
-                    value={jpgQuality}
+                    value={qualityDraft}
                     disabled={isRunning}
-                    onChange={(e) => setJpgQuality(Number(e.target.value) || 85)}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setQualityDraft(raw);
+                      const parsed = Number.parseInt(raw, 10);
+                      if (Number.isFinite(parsed) && parsed >= 30 && parsed <= 100) {
+                        setJpgQuality(parsed);
+                      }
+                    }}
+                    onBlur={commitQualityDraft}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") commitQualityDraft();
+                    }}
                   />
                 </label>
               )}

@@ -10,7 +10,6 @@ use image::{
 use lopdf::{content::Content, Dictionary, Document, Object, ObjectId, Stream};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -158,57 +157,41 @@ impl PdfEngineAdapter for NativePdfImageAdapter {
         let (mut doc, used_norm_temp) = match can_load_direct {
             Ok(d) => (d, false),
             Err(_) => {
-                if let Some(exe) = qpdf.locate_executable() {
-                    let mut cmd = tokio::process::Command::new(exe);
-                    cmd.args([
-                        OsString::from("--object-streams=disable"),
-                        input_for_load.into_os_string(),
-                        norm_path.clone().into_os_string(),
-                    ])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::piped());
+                qpdf.execute(
+                    super::qpdf::QpdfInput::DisableObjectStreams {
+                        input_path: input_for_load,
+                        output_path: norm_path.clone(),
+                    },
+                    cancel.clone(),
+                )
+                .await
+                .inspect_err(|_| {
+                    cleanup_temp_file(&norm_path);
+                })?;
 
-                    #[cfg(windows)]
-                    {
-                        cmd.creation_flags(0x0800_0000);
-                    }
+                let norm_clone = norm_path.clone();
+                let loaded_join = tokio::task::spawn_blocking(move || Document::load(&norm_clone))
+                    .await;
 
-                    let out = cmd.output().await.map_err(|e| EngineError::SpawnFailed {
-                        engine: "qpdf".to_string(),
-                        reason: e.to_string(),
-                    })?;
-
-                    if !matches!(out.status.code(), Some(0) | Some(3)) {
+                let loaded = match loaded_join {
+                    Ok(Ok(d)) => d,
+                    Ok(Err(e)) => {
                         cleanup_temp_file(&norm_path);
                         return Err(EngineError::ExecutionFailed {
                             engine: self.id().to_string(),
-                            code: out.status.code(),
-                            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                            code: None,
+                            stderr: format!("無法解析 PDF 結構：{e}"),
                         });
                     }
-
-                    let norm_clone = norm_path.clone();
-                    let loaded = tokio::task::spawn_blocking(move || Document::load(&norm_clone))
-                        .await
-                        .map_err(|e| EngineError::SpawnFailed {
+                    Err(e) => {
+                        cleanup_temp_file(&norm_path);
+                        return Err(EngineError::SpawnFailed {
                             engine: self.id().to_string(),
                             reason: e.to_string(),
-                        })?
-                        .map_err(|e| {
-                            cleanup_temp_file(&norm_path);
-                            EngineError::ExecutionFailed {
-                                engine: self.id().to_string(),
-                                code: None,
-                                stderr: format!("無法解析 PDF 結構：{e}"),
-                            }
-                        })?;
-                    (loaded, true)
-                } else {
-                    return Err(EngineError::NotFound {
-                        engine: "qpdf".to_string(),
-                    });
-                }
+                        });
+                    }
+                };
+                (loaded, true)
             }
         };
 

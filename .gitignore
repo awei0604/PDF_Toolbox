@@ -11,3 +11,10 @@ agent.md
 DESIGN.md
 ROADMAP.md
 docs/presentation.html
+CODE/
+*.exe
+*.msi
+*.zip
+*.7z
+*.log
+Thumbs.db

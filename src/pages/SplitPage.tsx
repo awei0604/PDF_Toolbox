@@ -222,9 +222,12 @@ export default function SplitPage({ isDragging }: SplitPageProps) {
                   className="input-number"
                   min={1}
                   max={Math.max(1, totalPages || 9999)}
-                  value={splitEveryN}
+                  value={splitEveryN === 0 ? "" : splitEveryN}
                   disabled={isRunning}
-                  onChange={(e) => setSplitEveryN(Number(e.target.value) || 0)}
+                  onChange={(e) => {
+                    const raw = e.target.value.trim();
+                    setSplitEveryN(raw === "" ? 0 : Number.parseInt(raw, 10) || 0);
+                  }}
                 />
               </label>
             </div>

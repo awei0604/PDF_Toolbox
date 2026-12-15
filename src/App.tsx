@@ -55,21 +55,20 @@ export default function App() {
   }, [refreshHealth]);
 
   useEffect(() => {
-    let unlistenProgress: (() => void) | undefined;
-    let unlistenFinished: (() => void) | undefined;
-    let unlistenMergeFinished: (() => void) | undefined;
-    let unlistenSplitProgress: (() => void) | undefined;
-    let unlistenSplitFinished: (() => void) | undefined;
-    let unlistenPageComposeFinished: (() => void) | undefined;
-    let unlistenConvertProgress: (() => void) | undefined;
-    let unlistenConvertFinished: (() => void) | undefined;
-    let unlistenSecurityFinished: (() => void) | undefined;
-    let unlistenDragDrop: (() => void) | undefined;
-    let unlistenCloseRequested: (() => void) | undefined;
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+
+    function trackUnlisten(fn: () => void) {
+      if (disposed) {
+        fn();
+      } else {
+        unlisteners.push(fn);
+      }
+    }
 
     async function setupListeners() {
-      unlistenCloseRequested = await getCurrentWindow().onCloseRequested(
-        async (event) => {
+      trackUnlisten(
+        await getCurrentWindow().onCloseRequested(async (event) => {
           const pmState = usePageManageStore.getState();
           if (pmState.discardModalOpen) {
             event.preventDefault();
@@ -93,141 +92,160 @@ export default function App() {
               event.preventDefault();
             }
           }
-        },
+        }),
       );
-      unlistenProgress = await listen<CompressionProgressEvent>(
-        "compression-progress",
-        (event) => useCompressStore.getState().handleProgressEvent(event.payload),
+      if (disposed) return;
+
+      trackUnlisten(
+        await listen<CompressionProgressEvent>("compression-progress", (event) =>
+          useCompressStore.getState().handleProgressEvent(event.payload),
+        ),
       );
+      if (disposed) return;
 
-      unlistenFinished = await listen<BatchFinishedEvent>(
-        "compression-batch-finished",
-        (event) => useCompressStore.getState().handleBatchFinished(event.payload),
+      trackUnlisten(
+        await listen<BatchFinishedEvent>("compression-batch-finished", (event) =>
+          useCompressStore.getState().handleBatchFinished(event.payload),
+        ),
       );
+      if (disposed) return;
 
-      unlistenMergeFinished = await listen<MergeFinishedEvent>(
-        "merge-finished",
-        (event) => useMergeStore.getState().handleMergeFinished(event.payload),
+      trackUnlisten(
+        await listen<MergeFinishedEvent>("merge-finished", (event) =>
+          useMergeStore.getState().handleMergeFinished(event.payload),
+        ),
       );
+      if (disposed) return;
 
-      unlistenSplitProgress = await listen<SplitProgressEvent>(
-        "split-progress",
-        (event) => useSplitStore.getState().handleSplitProgress(event.payload),
+      trackUnlisten(
+        await listen<SplitProgressEvent>("split-progress", (event) =>
+          useSplitStore.getState().handleSplitProgress(event.payload),
+        ),
       );
+      if (disposed) return;
 
-      unlistenSplitFinished = await listen<SplitFinishedEvent>(
-        "split-finished",
-        (event) => useSplitStore.getState().handleSplitFinished(event.payload),
+      trackUnlisten(
+        await listen<SplitFinishedEvent>("split-finished", (event) =>
+          useSplitStore.getState().handleSplitFinished(event.payload),
+        ),
       );
+      if (disposed) return;
 
-      unlistenPageComposeFinished = await listen<PageComposeFinishedEvent>(
-        "page-compose-finished",
-        (event) => usePageManageStore.getState().handleSaveFinished(event.payload),
+      trackUnlisten(
+        await listen<PageComposeFinishedEvent>("page-compose-finished", (event) =>
+          usePageManageStore.getState().handleSaveFinished(event.payload),
+        ),
       );
+      if (disposed) return;
 
-      unlistenConvertProgress = await listen<ImagesToPdfProgressEvent>(
-        "convert-images-progress",
-        (event) => useConvertStore.getState().handleImagesProgress(event.payload),
+      trackUnlisten(
+        await listen<ImagesToPdfProgressEvent>("convert-images-progress", (event) =>
+          useConvertStore.getState().handleImagesProgress(event.payload),
+        ),
       );
+      if (disposed) return;
 
-      unlistenConvertFinished = await listen<ImagesToPdfFinishedEvent>(
-        "convert-images-finished",
-        (event) => useConvertStore.getState().handleImagesFinished(event.payload),
+      trackUnlisten(
+        await listen<ImagesToPdfFinishedEvent>("convert-images-finished", (event) =>
+          useConvertStore.getState().handleImagesFinished(event.payload),
+        ),
       );
+      if (disposed) return;
 
-      unlistenSecurityFinished = await listen<SecurityFinishedEvent>(
-        "security-finished",
-        (event) => useSecurityStore.getState().handleFinished(event.payload),
+      trackUnlisten(
+        await listen<SecurityFinishedEvent>("security-finished", (event) =>
+          useSecurityStore.getState().handleFinished(event.payload),
+        ),
       );
+      if (disposed) return;
 
-      unlistenDragDrop = await getCurrentWebview().onDragDropEvent((event) => {
-        if (event.payload.type === "over" || event.payload.type === "enter") {
-          setIsDragging(true);
-        } else if (event.payload.type === "leave") {
-          setIsDragging(false);
-        } else if (event.payload.type === "drop") {
-          setIsDragging(false);
-          const droppedPaths = event.payload.paths;
-          if (droppedPaths.length === 0) return;
+      trackUnlisten(
+        await getCurrentWebview().onDragDropEvent((event) => {
+          if (event.payload.type === "over" || event.payload.type === "enter") {
+            setIsDragging(true);
+          } else if (event.payload.type === "drop") {
+            setIsDragging(false);
+            const droppedPaths = event.payload.paths;
+            if (droppedPaths.length === 0) return;
 
-          const currentPage = useAppStore.getState().page;
-          if (currentPage === "merge") {
-            const mergeState = useMergeStore.getState();
-            if (!mergeState.activeMergeJobId) {
-              void mergeState.addMergePaths(droppedPaths);
-            }
-          } else if (currentPage === "split") {
-            const splitState = useSplitStore.getState();
-            if (!splitState.activeSplitJobId) {
-              void splitState.setSplitPath(droppedPaths[0]);
-            }
-          } else if (currentPage === "pages") {
-            const pmState = usePageManageStore.getState();
-            if (!pmState.activeJobId) {
-              if (!pmState.primaryDoc) {
-                void pmState.openPrimaryPdf(droppedPaths[0]);
-              } else {
-                void pmState.prepareInsertPdf(droppedPaths[0]);
+            const currentPage = useAppStore.getState().page;
+            if (currentPage === "merge") {
+              const mergeState = useMergeStore.getState();
+              if (!mergeState.activeMergeJobId) {
+                void mergeState.addMergePaths(droppedPaths);
               }
-            }
-          } else if (currentPage === "security") {
-            const secState = useSecurityStore.getState();
-            if (!secState.activeJobId && !secState.saving) {
-              void secState.openFile(droppedPaths[0]);
-            }
-          } else if (currentPage === "convert") {
-            const cvState = useConvertStore.getState();
-            if (!cvState.isRunningLocal && !cvState.activeRustJobId) {
-              const hasImages = droppedPaths.some((p) => /\.(png|jpe?g)$/i.test(p));
-              if (cvState.tab === "imagesToPdf" || (hasImages && !droppedPaths[0].toLowerCase().endsWith(".pdf"))) {
-                if (cvState.tab !== "imagesToPdf") {
-                  cvState.setTab("imagesToPdf");
+            } else if (currentPage === "split") {
+              const splitState = useSplitStore.getState();
+              if (!splitState.activeSplitJobId) {
+                void splitState.setSplitPath(droppedPaths[0]);
+              }
+            } else if (currentPage === "pages") {
+              const pmState = usePageManageStore.getState();
+              if (!pmState.activeJobId) {
+                if (!pmState.primaryDoc) {
+                  void pmState.openPrimaryPdf(droppedPaths[0]);
+                } else {
+                  void pmState.prepareInsertPdf(droppedPaths[0]);
                 }
-                void cvState.addImagePaths(droppedPaths);
+              }
+            } else if (currentPage === "security") {
+              const secState = useSecurityStore.getState();
+              if (!secState.activeJobId && !secState.saving) {
+                void secState.openFile(droppedPaths[0]);
+              }
+            } else if (currentPage === "convert") {
+              const cvState = useConvertStore.getState();
+              if (!cvState.isRunningLocal && !cvState.activeRustJobId) {
+                const hasImages = droppedPaths.some((p) => /\.(png|jpe?g)$/i.test(p));
+                if (
+                  cvState.tab === "imagesToPdf" ||
+                  (hasImages && !droppedPaths[0].toLowerCase().endsWith(".pdf"))
+                ) {
+                  if (cvState.tab !== "imagesToPdf") {
+                    cvState.setTab("imagesToPdf");
+                  }
+                  void cvState.addImagePaths(droppedPaths);
+                } else {
+                  void cvState.openPdfSource(droppedPaths[0]);
+                }
+              }
+            } else {
+              // Home or Compress: if images are dropped on Home, route straight to PNG/JPG -> PDF!
+              const allImages = droppedPaths.every((p) => /\.(png|jpe?g)$/i.test(p));
+              if (currentPage === "home" && allImages) {
+                const cvState = useConvertStore.getState();
+                if (!cvState.isRunningLocal && !cvState.activeRustJobId) {
+                  cvState.setTab("imagesToPdf");
+                  void cvState.addImagePaths(droppedPaths).then(() => {
+                    setPage("convert");
+                  });
+                }
               } else {
-                void cvState.openPdfSource(droppedPaths[0]);
+                const compressState = useCompressStore.getState();
+                if (!compressState.activeBatchId) {
+                  void compressState.addPdfPaths(droppedPaths).then(() => {
+                    if (useAppStore.getState().page === "home") {
+                      setPage("compress");
+                    }
+                  });
+                }
               }
             }
           } else {
-            // Home or Compress: if images are dropped on Home, route straight to PNG/JPG -> PDF!
-            const allImages = droppedPaths.every((p) => /\.(png|jpe?g)$/i.test(p));
-            if (currentPage === "home" && allImages) {
-              const cvState = useConvertStore.getState();
-              if (!cvState.isRunningLocal && !cvState.activeRustJobId) {
-                cvState.setTab("imagesToPdf");
-                void cvState.addImagePaths(droppedPaths).then(() => {
-                  setPage("convert");
-                });
-              }
-            } else {
-              const compressState = useCompressStore.getState();
-              if (!compressState.activeBatchId) {
-                void compressState.addPdfPaths(droppedPaths).then(() => {
-                  if (useAppStore.getState().page === "home") {
-                    setPage("compress");
-                  }
-                });
-              }
-            }
+            // "leave" or "cancel"
+            setIsDragging(false);
           }
-        }
-      });
+        }),
+      );
     }
 
     void setupListeners();
 
     return () => {
-      unlistenProgress?.();
-      unlistenFinished?.();
-      unlistenMergeFinished?.();
-      unlistenSplitProgress?.();
-      unlistenSplitFinished?.();
-      unlistenPageComposeFinished?.();
-      unlistenConvertProgress?.();
-      unlistenConvertFinished?.();
-      unlistenSecurityFinished?.();
-      unlistenDragDrop?.();
-      unlistenCloseRequested?.();
+      disposed = true;
+      for (const fn of unlisteners.splice(0)) {
+        fn();
+      }
     };
   }, [setPage]);
 

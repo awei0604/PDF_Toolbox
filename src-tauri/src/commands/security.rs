@@ -690,9 +690,7 @@ async fn run_and_verify(
     cancel: CancellationToken,
 ) -> Result<(u32, u64), SecurityFailure> {
     let encrypting = encrypt_plan.is_some();
-    let open_with: Option<Secret>;
-
-    match encrypt_plan {
+    let open_with: Option<Secret> = match encrypt_plan {
         Some((user, owner, permissions)) => {
             qpdf.execute(
                 QpdfInput::Encrypt {
@@ -707,7 +705,7 @@ async fn run_and_verify(
             )
             .await
             .map_err(|e| map_engine_error(e, "加密失敗"))?;
-            open_with = (!user.is_empty()).then_some(user);
+            (!user.is_empty()).then_some(user)
         }
         None => {
             qpdf.execute(
@@ -720,9 +718,9 @@ async fn run_and_verify(
             )
             .await
             .map_err(|e| map_engine_error(e, "移除密碼失敗"))?;
-            open_with = None;
+            None
         }
-    }
+    };
 
     // The result must open with exactly the password the user chose.
     qpdf.execute(

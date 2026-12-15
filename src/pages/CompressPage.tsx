@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import UploadDropzone from "../components/UploadDropzone";
@@ -58,6 +58,34 @@ export default function CompressPage({ isDragging }: CompressPageProps) {
   const cancelCompression = useCompressStore((s) => s.cancelCompression);
 
   const [revealError, setRevealError] = useState<string | null>(null);
+  const [dpiDraft, setDpiDraft] = useState(String(customDpi));
+  const [qualityDraft, setQualityDraft] = useState(String(customJpegQuality));
+
+  useEffect(() => {
+    setDpiDraft(String(customDpi));
+  }, [customDpi]);
+
+  useEffect(() => {
+    setQualityDraft(String(customJpegQuality));
+  }, [customJpegQuality]);
+
+  function commitDpiDraft() {
+    const parsed = Number.parseInt(dpiDraft, 10);
+    const clamped = Number.isFinite(parsed)
+      ? Math.min(300, Math.max(50, parsed))
+      : customDpi;
+    setCustomDpi(clamped);
+    setDpiDraft(String(clamped));
+  }
+
+  function commitQualityDraft() {
+    const parsed = Number.parseInt(qualityDraft, 10);
+    const clamped = Number.isFinite(parsed)
+      ? Math.min(95, Math.max(30, parsed))
+      : customJpegQuality;
+    setCustomJpegQuality(clamped);
+    setQualityDraft(String(clamped));
+  }
 
   const isRunning = activeBatchId !== null;
   const runnableCount = files.filter((f) => f.status !== "invalid").length;
@@ -254,9 +282,20 @@ export default function CompressPage({ isDragging }: CompressPageProps) {
                   className="input-number"
                   min={50}
                   max={300}
-                  value={customDpi}
+                  value={dpiDraft}
                   disabled={isRunning}
-                  onChange={(e) => setCustomDpi(Number(e.target.value) || 120)}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setDpiDraft(raw);
+                    const parsed = Number.parseInt(raw, 10);
+                    if (Number.isFinite(parsed) && parsed >= 50 && parsed <= 300) {
+                      setCustomDpi(parsed);
+                    }
+                  }}
+                  onBlur={commitDpiDraft}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") commitDpiDraft();
+                  }}
                 />
               </label>
               <label className="field-label">
@@ -266,9 +305,20 @@ export default function CompressPage({ isDragging }: CompressPageProps) {
                   className="input-number"
                   min={30}
                   max={95}
-                  value={customJpegQuality}
+                  value={qualityDraft}
                   disabled={isRunning}
-                  onChange={(e) => setCustomJpegQuality(Number(e.target.value) || 75)}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setQualityDraft(raw);
+                    const parsed = Number.parseInt(raw, 10);
+                    if (Number.isFinite(parsed) && parsed >= 30 && parsed <= 95) {
+                      setCustomJpegQuality(parsed);
+                    }
+                  }}
+                  onBlur={commitQualityDraft}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") commitQualityDraft();
+                  }}
                 />
               </label>
             </div>

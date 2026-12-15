@@ -1028,7 +1028,8 @@ mod tests {
         let qpdf = QpdfAdapter::new(None);
         let (_tx, cancel) = CancellationToken::pair();
 
-        let attempts: Vec<(&str, Box<dyn Fn(&mut MetadataEdit)>)> = vec![
+        type Mutator = Box<dyn Fn(&mut MetadataEdit)>;
+        let attempts: Vec<(&str, Mutator)> = vec![
             ("empty key", Box::new(|e| e.custom = vec![CustomProperty { key: " ".into(), value: "x".into() }])),
             ("duplicate", Box::new(|e| e.custom = vec![
                 CustomProperty { key: "A".into(), value: "1".into() },

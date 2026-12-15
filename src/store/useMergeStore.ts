@@ -141,50 +141,49 @@ export const useMergeStore = create<MergeState>((set, get) => ({
   },
 
   handleMergeFinished: (event) => {
-    set((state) => {
-      if (state.activeMergeJobId && state.activeMergeJobId !== event.jobId) {
-        return state;
-      }
+    const state = get();
+    if (state.activeMergeJobId !== event.jobId) return;
 
-      if (
-        event.status === "success" &&
-        event.outputPath &&
-        event.pageCount !== null &&
-        event.sizeBytes !== null
-      ) {
-        const fileName = event.outputPath.split(/[\\/]/).pop() ?? "merged.pdf";
-        useAppStore.getState().recordRecentTask({
-          id: event.jobId,
-          timestamp: new Date().toISOString(),
-          tool: "merge",
-          fileName,
-          outputBytes: event.sizeBytes,
-          detail: `合併 · 共 ${event.pageCount} 頁`,
-          outputPath: event.outputPath,
-        });
+    if (
+      event.status === "success" &&
+      event.outputPath &&
+      event.pageCount !== null &&
+      event.sizeBytes !== null
+    ) {
+      const fileName = event.outputPath.split(/[\\/]/).pop() ?? "merged.pdf";
+      useAppStore.getState().recordRecentTask({
+        id: event.jobId,
+        timestamp: new Date().toISOString(),
+        tool: "merge",
+        fileName,
+        outputBytes: event.sizeBytes,
+        detail: `合併 · 共 ${event.pageCount} 頁`,
+        outputPath: event.outputPath,
+      });
 
-        return {
-          activeMergeJobId: null,
-          mergeResult: {
-            outputPath: event.outputPath,
-            pageCount: event.pageCount,
-            sizeBytes: event.sizeBytes,
-          },
-          mergeError: null,
-        };
-      }
-
-      if (event.status === "cancelled") {
-        return {
-          activeMergeJobId: null,
-          mergeError: "已取消合併任務。",
-        };
-      }
-
-      return {
+      set({
         activeMergeJobId: null,
-        mergeError: event.error ?? "合併失敗。",
-      };
+        mergeResult: {
+          outputPath: event.outputPath,
+          pageCount: event.pageCount,
+          sizeBytes: event.sizeBytes,
+        },
+        mergeError: null,
+      });
+      return;
+    }
+
+    if (event.status === "cancelled") {
+      set({
+        activeMergeJobId: null,
+        mergeError: "已取消合併任務。",
+      });
+      return;
+    }
+
+    set({
+      activeMergeJobId: null,
+      mergeError: event.error ?? "合併失敗。",
     });
   },
 }));

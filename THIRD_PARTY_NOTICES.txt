@@ -1,0 +1,62 @@
+PDF Toolbox — Third-Party Software Notices and Licenses
+=======================================================
+
+PDF Toolbox incorporates or bundles the following third-party open-source
+software components. Each component is governed by its respective license.
+
+------------------------------------------------------------------------
+1. qpdf 12.4.3 (msvc64)
+------------------------------------------------------------------------
+Source: https://github.com/qpdf/qpdf
+License: Apache License, Version 2.0
+
+Copyright (c) 2005-2021 Jay Berkenbilt
+Copyright (c) 2022-2026 Jay Berkenbilt and Manfred Holger
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+Note: The bundled qpdf directory includes Microsoft Visual C++ Runtime
+DLLs redistributed with the official qpdf-12.4.3-msvc64 release archive.
+
+------------------------------------------------------------------------
+2. PDF.js (pdfjs-dist)
+------------------------------------------------------------------------
+Source: https://github.com/mozilla/pdf.js
+License: Apache License, Version 2.0
+Copyright (c) Mozilla and individual contributors.
+
+------------------------------------------------------------------------
+3. Frontend Dependencies
+------------------------------------------------------------------------
+- React & React DOM (MIT License) — Meta Platforms, Inc. and affiliates.
+- Zustand (MIT License) — Paul Henschel and contributors.
+- @tauri-apps/api, @tauri-apps/plugin-dialog (MIT OR Apache-2.0) — Tauri Programme within The Commons Conservancy.
+
+------------------------------------------------------------------------
+4. Backend Rust Dependencies
+------------------------------------------------------------------------
+- tauri, tauri-plugin-dialog (MIT OR Apache-2.0)
+- serde, serde_json (MIT OR Apache-2.0)
+- thiserror (MIT OR Apache-2.0)
+- tokio (MIT)
+- uuid (MIT OR Apache-2.0)
+- lopdf (MIT)
+- image (MIT OR Apache-2.0)
+- flate2 (MIT OR Apache-2.0)
+- base64 (MIT OR Apache-2.0)
+
+------------------------------------------------------------------------
+5. Optional External Engine (NOT Bundled)
+------------------------------------------------------------------------
+Ghostscript (GNU AGPLv3 / Artifex Commercial License) is NOT bundled
+with PDF Toolbox. It is only detected if separately installed by the user.

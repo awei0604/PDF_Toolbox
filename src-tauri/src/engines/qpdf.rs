@@ -103,6 +103,11 @@ pub enum QpdfInput {
         input_path: PathBuf,
         output_path: PathBuf,
     },
+    /// Unpacks PDF 1.5+ object streams (`--object-streams=disable`) so `lopdf` can parse cleanly.
+    DisableObjectStreams {
+        input_path: PathBuf,
+        output_path: PathBuf,
+    },
     /// Merge multiple PDFs in exact order into `output_path`.
     MergeFiles {
         input_paths: Vec<PathBuf>,
@@ -169,11 +174,25 @@ pub struct QpdfOutput {
 
 pub struct QpdfAdapter {
     app_resource_dir: Option<PathBuf>,
+    #[cfg(test)]
+    override_exe: Option<PathBuf>,
 }
 
 impl QpdfAdapter {
     pub fn new(app_resource_dir: Option<PathBuf>) -> Self {
-        Self { app_resource_dir }
+        Self {
+            app_resource_dir,
+            #[cfg(test)]
+            override_exe: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_override_exe(path: PathBuf) -> Self {
+        Self {
+            app_resource_dir: None,
+            override_exe: Some(path),
+        }
     }
 
     fn candidate_paths(&self) -> Vec<PathBuf> {
@@ -499,6 +518,15 @@ impl PdfEngineAdapter for QpdfAdapter {
     }
 
     fn locate_executable(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(ref forced) = self.override_exe {
+            return if forced.is_file() {
+                Some(forced.clone())
+            } else {
+                None
+            };
+        }
+
         for candidate in self.candidate_paths() {
             if candidate.is_file() {
                 return Some(candidate);
@@ -591,6 +619,17 @@ impl PdfEngineAdapter for QpdfAdapter {
                     OsString::from("--compress-streams=y"),
                     OsString::from("--recompress-flate"),
                     OsString::from("--object-streams=generate"),
+                    input_path.into_os_string(),
+                    output_path.into_os_string(),
+                ];
+                self.run_args(&args, cancel).await
+            }
+            QpdfInput::DisableObjectStreams {
+                input_path,
+                output_path,
+            } => {
+                let args = vec![
+                    OsString::from("--object-streams=disable"),
                     input_path.into_os_string(),
                     output_path.into_os_string(),
                 ];
@@ -821,5 +860,51 @@ trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n247\n%%EOF\n";
         assert!(check_res.is_ok(), "output check failed: {check_res:?}");
 
         let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[tokio::test]
+    async fn missing_and_unlaunchable_external_engine_handled_gracefully() {
+        let dir = std::env::temp_dir()
+            .join("pdf-toolbox")
+            .join(format!("qpdf_missing_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing_adapter = QpdfAdapter::with_override_exe(dir.join("nonexistent_qpdf.exe"));
+        let status = missing_adapter.inspect().await;
+        assert!(!status.available);
+        assert!(status.executable_path.is_none());
+
+        let (_tx, cancel) = CancellationToken::pair();
+        let err = missing_adapter
+            .execute(
+                QpdfInput::Check {
+                    input_path: dir.join("dummy.pdf"),
+                },
+                cancel.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EngineError::NotFound { .. }));
+
+        let fake_exe = dir.join("broken_qpdf.exe");
+        std::fs::write(&fake_exe, b"not a valid PE executable").unwrap();
+        let broken_adapter = QpdfAdapter::with_override_exe(fake_exe);
+        assert!(!broken_adapter.inspect().await.available);
+
+        let err2 = broken_adapter
+            .execute(
+                QpdfInput::Check {
+                    input_path: dir.join("dummy.pdf"),
+                },
+                cancel,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err2,
+            EngineError::SpawnFailed { .. } | EngineError::ExecutionFailed { .. }
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

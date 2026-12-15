@@ -320,9 +320,22 @@ export const usePageManageStore = create<PageManageState>((set, get) => ({
       return;
     }
 
+    const prevPending = get().pendingInsertDoc;
     set({ openingInsertDoc: true, error: null });
     try {
       const meta = await invoke<PreviewDocMeta>("open_preview_pdf", { path });
+      if (
+        prevPending &&
+        prevPending.docId !== meta.docId &&
+        !get().loadedDocs[prevPending.docId]
+      ) {
+        await releasePdfDocument(prevPending.docId);
+        try {
+          await invoke("release_preview_pdfs", { docIds: [prevPending.docId] });
+        } catch {
+          // Ignore cleanup errors.
+        }
+      }
       const defaultRange = meta.pageCount === 1 ? "1" : `1-${meta.pageCount}`;
       set({
         openingInsertDoc: false,
@@ -450,53 +463,52 @@ export const usePageManageStore = create<PageManageState>((set, get) => ({
   },
 
   handleSaveFinished: (event) => {
-    set((state) => {
-      if (state.activeJobId && state.activeJobId !== event.jobId) {
-        return state;
-      }
+    const state = get();
+    if (state.activeJobId !== event.jobId) return;
 
-      if (
-        event.status === "success" &&
-        event.outputPath &&
-        event.pageCount !== null &&
-        event.sizeBytes !== null
-      ) {
-        const fileName = event.outputPath.split(/[\\/]/).pop() ?? "edited.pdf";
-        useAppStore.getState().recordRecentTask({
-          id: event.jobId,
-          timestamp: new Date().toISOString(),
-          tool: "pages",
-          fileName,
-          outputBytes: event.sizeBytes,
-          detail: `頁面管理 · 共 ${event.pageCount} 頁`,
-          outputPath: event.outputPath,
-        });
+    if (
+      event.status === "success" &&
+      event.outputPath &&
+      event.pageCount !== null &&
+      event.sizeBytes !== null
+    ) {
+      const fileName = event.outputPath.split(/[\\/]/).pop() ?? "edited.pdf";
+      useAppStore.getState().recordRecentTask({
+        id: event.jobId,
+        timestamp: new Date().toISOString(),
+        tool: "pages",
+        fileName,
+        outputBytes: event.sizeBytes,
+        detail: `頁面管理 · 共 ${event.pageCount} 頁`,
+        outputPath: event.outputPath,
+      });
 
-        const newSavedSig = computePagesSignature(state.pages);
-        return {
-          activeJobId: null,
-          savedSignature: newSavedSig,
-          hasUnsavedChanges: false,
-          saveResult: {
-            outputPath: event.outputPath,
-            pageCount: event.pageCount,
-            sizeBytes: event.sizeBytes,
-          },
-          error: null,
-        };
-      }
-
-      if (event.status === "cancelled") {
-        return {
-          activeJobId: null,
-          error: "已取消儲存任務。",
-        };
-      }
-
-      return {
+      const newSavedSig = computePagesSignature(state.pages);
+      set({
         activeJobId: null,
-        error: event.error ?? "儲存新 PDF 失敗。",
-      };
+        savedSignature: newSavedSig,
+        hasUnsavedChanges: false,
+        saveResult: {
+          outputPath: event.outputPath,
+          pageCount: event.pageCount,
+          sizeBytes: event.sizeBytes,
+        },
+        error: null,
+      });
+      return;
+    }
+
+    if (event.status === "cancelled") {
+      set({
+        activeJobId: null,
+        error: "已取消儲存任務。",
+      });
+      return;
+    }
+
+    set({
+      activeJobId: null,
+      error: event.error ?? "儲存新 PDF 失敗。",
     });
   },
 

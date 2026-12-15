@@ -3,6 +3,11 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { useAppStore } from "../store/useAppStore";
 import { useCompressStore } from "../store/useCompressStore";
+import { useConvertStore } from "../store/useConvertStore";
+import { useMergeStore } from "../store/useMergeStore";
+import { usePageManageStore } from "../store/usePageManageStore";
+import { useSecurityStore } from "../store/useSecurityStore";
+import { useSplitStore } from "../store/useSplitStore";
 import type { CompressionModeKey, TempDirStats } from "../types";
 import { formatBytes } from "../utils/format";
 
@@ -20,6 +25,14 @@ export default function SettingsPage() {
   const [tempStats, setTempStats] = useState<TempDirStats | null>(null);
   const [tempMessage, setTempMessage] = useState<string | null>(null);
   const [clearingTemp, setClearingTemp] = useState(false);
+
+  const anyTaskBusy =
+    useCompressStore((s) => s.activeBatchId !== null) ||
+    useMergeStore((s) => s.activeMergeJobId !== null) ||
+    useSplitStore((s) => s.activeSplitJobId !== null) ||
+    usePageManageStore((s) => s.activeJobId !== null) ||
+    useConvertStore((s) => s.isRunningLocal || s.activeRustJobId !== null) ||
+    useSecurityStore((s) => s.activeJobId !== null || s.saving);
 
   async function loadTempStats() {
     try {
@@ -123,7 +136,7 @@ export default function SettingsPage() {
             </div>
             <button
               className="btn btn-sm"
-              disabled={clearingTemp}
+              disabled={clearingTemp || anyTaskBusy}
               onClick={() => void handleClearTemp()}
             >
               {clearingTemp ? "清理中..." : "清理暫存檔"}
@@ -191,7 +204,7 @@ export default function SettingsPage() {
               <div className="setting-desc">Windows 桌面本機 PDF 工具箱。</div>
               <div className="setting-desc">
                 使用第三方開源元件：Tauri 2 (MIT/Apache-2.0)、qpdf (Apache-2.0)、PDF.js
-                (Apache-2.0)、React &amp; Zustand (MIT)。完整條款見專案 docs/LICENSES.md。
+                (Apache-2.0)、React &amp; Zustand (MIT)。完整條款見安裝目錄 THIRD_PARTY_NOTICES.txt。
               </div>
             </div>
           </div>

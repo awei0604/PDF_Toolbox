@@ -651,6 +651,7 @@ fn encode_image_xobject_stream(img_path: &Path) -> Result<(Stream, u32, u32), St
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_images_to_pdf(
     qpdf: &QpdfAdapter,
     input_paths: &[PathBuf],

@@ -16,16 +16,11 @@ pub struct PreviewRegistry {
 impl PreviewRegistry {
     pub fn register_file(&self, path: PathBuf) -> String {
         let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+        let id = uuid::Uuid::new_v4().to_string();
         if let Ok(mut map) = self.by_id.lock() {
-            if let Some((existing_id, _)) = map.iter().find(|(_, p)| *p == &canonical) {
-                return existing_id.clone();
-            }
-            let id = uuid::Uuid::new_v4().to_string();
             map.insert(id.clone(), canonical);
-            id
-        } else {
-            uuid::Uuid::new_v4().to_string()
         }
+        id
     }
 
     pub fn get_path(&self, doc_id: &str) -> Option<PathBuf> {

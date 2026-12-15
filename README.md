@@ -59,6 +59,7 @@
 **掃描檔可以透過 PDF → TXT 轉出文字嗎？**  
 PDF 轉 TXT 僅擷取檔案既有的內嵌文字層；純圖片掃描檔需另外透過 OCR 工具進行文字辨識。
 
-## 授權
+## 授權與更新紀錄
 
-本專案使用的第三方開源元件與授權條款請見 [docs/LICENSES.md](docs/LICENSES.md)。
+- 第三方開源元件與授權條款請見 [docs/LICENSES.md](docs/LICENSES.md) 與隨安裝包附帶的 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)。
+- 版本與更新紀錄請見 [CHANGELOG.md](CHANGELOG.md)。

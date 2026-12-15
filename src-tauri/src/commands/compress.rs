@@ -385,6 +385,7 @@ enum SingleFileError {
     Failed(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn process_single_file(
     qpdf: &QpdfAdapter,
     native_img: &NativePdfImageAdapter,

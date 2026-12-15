@@ -3,9 +3,10 @@ use crate::engines::{
     EngineStatus, PdfEngineAdapter,
 };
 use crate::fs_safe::{clear_temp_dir, inspect_temp_dir, TempDirStats};
+use crate::tasks::TaskRegistry;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use tauri::Manager;
+use tauri::{Manager, State};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,7 +41,10 @@ pub fn get_temp_dir_stats() -> Result<TempDirStats, String> {
 }
 
 #[tauri::command]
-pub fn clear_temp_files() -> Result<TempDirStats, String> {
+pub fn clear_temp_files(registry: State<'_, TaskRegistry>) -> Result<TempDirStats, String> {
+    if registry.has_active_tasks() {
+        return Err("目前有正在執行的背景任務，請待任務完成或取消後再清理暫存檔。".to_string());
+    }
     clear_temp_dir()
 }
 

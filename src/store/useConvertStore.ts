@@ -592,68 +592,63 @@ export const useConvertStore = create<ConvertState>((set, get) => ({
   },
 
   handleImagesProgress: (event) => {
-    set((state) => {
-      if (state.activeRustJobId && state.activeRustJobId !== event.jobId) {
-        return state;
-      }
-      return {
-        progress: {
-          completed: event.completed,
-          total: event.total,
-          label: `正在寫入第 ${event.completed} / ${event.total} 張圖片`,
-        },
-      };
+    if (get().activeRustJobId !== event.jobId) return;
+    set({
+      progress: {
+        completed: event.completed,
+        total: event.total,
+        label: `正在寫入第 ${event.completed} / ${event.total} 張圖片`,
+      },
     });
   },
 
   handleImagesFinished: (event) => {
-    set((state) => {
-      if (state.activeRustJobId && state.activeRustJobId !== event.jobId) {
-        return state;
-      }
+    const state = get();
+    if (state.activeRustJobId !== event.jobId) return;
 
-      if (
-        event.status === "success" &&
-        event.outputPath &&
-        event.pageCount !== null &&
-        event.sizeBytes !== null
-      ) {
-        const fileName = event.outputPath.split(/[\\/]/).pop() ?? "images.pdf";
-        useAppStore.getState().recordRecentTask({
-          id: event.jobId,
-          timestamp: new Date().toISOString(),
-          tool: "convert",
-          fileName,
-          outputBytes: event.sizeBytes,
-          detail: `圖片轉 PDF · 共 ${event.pageCount} 頁`,
-          outputPath: event.outputPath,
-        });
+    if (
+      event.status === "success" &&
+      event.outputPath &&
+      event.pageCount !== null &&
+      event.sizeBytes !== null
+    ) {
+      const fileName = event.outputPath.split(/[\\/]/).pop() ?? "images.pdf";
+      useAppStore.getState().recordRecentTask({
+        id: event.jobId,
+        timestamp: new Date().toISOString(),
+        tool: "convert",
+        fileName,
+        outputBytes: event.sizeBytes,
+        detail: `圖片轉 PDF · 共 ${event.pageCount} 頁`,
+        outputPath: event.outputPath,
+      });
 
-        return {
-          activeRustJobId: null,
-          progress: null,
-          pdfResult: {
-            outputPath: event.outputPath,
-            pageCount: event.pageCount,
-            sizeBytes: event.sizeBytes,
-          },
-          error: null,
-        };
-      }
-
-      if (event.status === "cancelled") {
-        return {
-          activeRustJobId: null,
-          progress: null,
-          cancelled: true,
-        };
-      }
-
-      return {
+      set({
         activeRustJobId: null,
         progress: null,
-        error: event.error ?? "圖片轉 PDF 失敗。",
-      };
+        pdfResult: {
+          outputPath: event.outputPath,
+          pageCount: event.pageCount,
+          sizeBytes: event.sizeBytes,
+        },
+        error: null,
+      });
+      return;
+    }
+
+    if (event.status === "cancelled") {
+      set({
+        activeRustJobId: null,
+        progress: null,
+        cancelled: true,
+      });
+      return;
+    }
+
+    set({
+      activeRustJobId: null,
+      progress: null,
+      error: event.error ?? "圖片轉 PDF 失敗。",
     });
   },
 

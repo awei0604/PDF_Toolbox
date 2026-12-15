@@ -397,7 +397,7 @@ pub fn clear_temp_dir() -> Result<TempDirStats, String> {
     inspect_temp_dir()
 }
 
-fn format_io_error(
+pub(crate) fn format_io_error(
     prefix: &str,
     err: &std::io::Error,
     _fallback: Option<&std::io::Error>,
@@ -440,6 +440,49 @@ mod tests {
         let second = resolve_safe_output_path(&src, None, "_compressed").unwrap();
         assert_eq!(second.file_name().unwrap(), "測試 文件_compressed (2).pdf");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_full_and_permission_denied_io_errors_produce_actionable_messages() {
+        let storage_full = std::io::Error::from(ErrorKind::StorageFull);
+        assert!(format_io_error("無法寫入選取的資料夾。", &storage_full, None).contains("磁碟空間不足"));
+
+        let win_disk_full = std::io::Error::from_raw_os_error(112);
+        assert!(format_io_error("無法寫入選取的資料夾。", &win_disk_full, None).contains("磁碟空間不足"));
+
+        let perm_denied = std::io::Error::from(ErrorKind::PermissionDenied);
+        assert!(format_io_error("無法寫入選取的資料夾。", &perm_denied, None).contains("權限"));
+    }
+
+    #[test]
+    fn readonly_destination_fails_safely_and_cleans_sibling_temp() {
+        let dir = app_temp_dir().unwrap().join(format!("readonly_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("readonly_target.pdf");
+        let temp = dir.join("verified_new.pdf");
+        fs::write(&target, b"ORIGINAL_CONTENT").unwrap();
+        fs::write(&temp, b"NEW_CONTENT").unwrap();
+
+        let mut perms = fs::metadata(&target).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&target, perms).unwrap();
+
+        let result = replace_file_with_temp(&temp, &target);
+        assert!(result.is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"ORIGINAL_CONTENT");
+
+        let leftover_tmp: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".pdftoolbox-"))
+            .collect();
+        assert!(leftover_tmp.is_empty());
+
+        let mut perms = fs::metadata(&target).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(&target, perms).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

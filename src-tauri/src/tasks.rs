@@ -33,4 +33,11 @@ impl TaskRegistry {
             map.remove(task_id);
         }
     }
+
+    pub fn has_active_tasks(&self) -> bool {
+        self.active
+            .lock()
+            .map(|map| !map.is_empty())
+            .unwrap_or(false)
+    }
 }
