@@ -6,11 +6,13 @@ import UnsavedChangesModal from "./components/UnsavedChangesModal";
 import { useAppStore } from "./store/useAppStore";
 import { useCompressStore } from "./store/useCompressStore";
 import { useConvertStore } from "./store/useConvertStore";
+import { useEditorStore } from "./store/useEditorStore";
 import { useMergeStore } from "./store/useMergeStore";
 import { usePageManageStore } from "./store/usePageManageStore";
 import { useSecurityStore } from "./store/useSecurityStore";
 import { useSplitStore } from "./store/useSplitStore";
 import HomePage from "./pages/HomePage";
+import EditorPage from "./pages/EditorPage";
 import CompressPage from "./pages/CompressPage";
 import MergePage from "./pages/MergePage";
 import SplitPage from "./pages/SplitPage";
@@ -47,6 +49,8 @@ export default function App() {
 
   const securityBusy = useSecurityStore((s) => s.activeJobId !== null || s.saving);
   const securityDirty = useSecurityStore((s) => s.hasUnsavedChanges);
+  const editorBusy = useEditorStore((s) => s.saving || s.loadingDoc);
+  const editorDirty = useEditorStore((s) => s.hasUnsavedChanges);
 
   const [isDragging, setIsDragging] = useState(false);
 
@@ -88,6 +92,18 @@ export default function App() {
           }
           if (secState.hasUnsavedChanges) {
             const shouldDiscard = await secState.requestDiscardConfirmation();
+            if (!shouldDiscard) {
+              event.preventDefault();
+              return;
+            }
+          }
+          const edState = useEditorStore.getState();
+          if (edState.discardModalOpen) {
+            event.preventDefault();
+            return;
+          }
+          if (edState.hasUnsavedChanges) {
+            const shouldDiscard = await edState.requestDiscardConfirmation();
             if (!shouldDiscard) {
               event.preventDefault();
             }
@@ -169,7 +185,12 @@ export default function App() {
             if (droppedPaths.length === 0) return;
 
             const currentPage = useAppStore.getState().page;
-            if (currentPage === "merge") {
+            if (currentPage === "editor") {
+              const edState = useEditorStore.getState();
+              if (!edState.saving && !edState.loadingDoc) {
+                void edState.openPdfPath(droppedPaths[0]);
+              }
+            } else if (currentPage === "merge") {
               const mergeState = useMergeStore.getState();
               if (!mergeState.activeMergeJobId) {
                 void mergeState.addMergePaths(droppedPaths);
@@ -323,6 +344,18 @@ export default function App() {
               <span className="nav-tag">未儲存</span>
             ) : null}
           </button>
+          <button
+            type="button"
+            className={`nav-item ${page === "editor" ? "active" : ""}`}
+            onClick={() => setPage("editor")}
+          >
+            <span>PDF 編輯器</span>
+            {editorBusy ? (
+              <span className="nav-tag">處理中</span>
+            ) : editorDirty ? (
+              <span className="nav-tag">未儲存</span>
+            ) : null}
+          </button>
         </nav>
 
         <div className="sidebar-footer">
@@ -338,6 +371,7 @@ export default function App() {
 
       <main className="workspace">
         {page === "home" && <HomePage isDragging={isDragging} />}
+        {page === "editor" && <EditorPage isDragging={isDragging} />}
         {page === "compress" && <CompressPage isDragging={isDragging} />}
         {page === "merge" && <MergePage isDragging={isDragging} />}
         {page === "split" && <SplitPage isDragging={isDragging} />}

@@ -1,5 +1,6 @@
 export type NavPage =
   | "home"
+  | "editor"
   | "compress"
   | "merge"
   | "split"

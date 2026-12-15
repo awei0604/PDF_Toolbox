@@ -63,3 +63,28 @@ PDF 轉 TXT 僅擷取檔案既有的內嵌文字層；純圖片掃描檔需另�
 
 - 第三方開源元件與授權條款請見 [docs/LICENSES.md](docs/LICENSES.md) 與隨安裝包附帶的 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)。
 - 版本與更新紀錄請見 [CHANGELOG.md](CHANGELOG.md)。
+
+## 原始碼建置與執行說明
+
+### 環境需求
+- **作業系統**：Windows 10 / 11（64 位元，需具備 Microsoft Edge WebView2 Runtime）
+- **Node.js**：v18 以上（含 `npm`）
+- **Rust**：穩定版（含 `cargo`）
+- **C++ 建置工具**：Visual Studio Build Tools（需勾選「使用 C++ 的桌面開發」）
+
+### 執行與打包步驟
+1. 安裝前端相依套件：
+   ```powershell
+   npm install
+   ```
+2. 啟動開發模式（會同時啟動 Vite 前端與 Tauri 桌面視窗）：
+   ```powershell
+   npm run tauri dev
+   ```
+3. 建置正式版執行檔與 NSIS 安裝包：
+   ```powershell
+   npm run tauri build
+   ```
+   建置完成後，輸出檔案位於：
+   - 執行檔：`src-tauri/target/release/pdf-toolbox.exe`
+   - 安裝包：`src-tauri/target/release/bundle/nsis/PDF Toolbox_1.0.0_x64-setup.exe`

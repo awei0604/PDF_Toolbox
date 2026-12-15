@@ -1,16 +1,23 @@
 import { useEffect, useRef } from "react";
 import { useAppStore } from "../store/useAppStore";
+import { useEditorStore } from "../store/useEditorStore";
 import { usePageManageStore } from "../store/usePageManageStore";
 import { useSecurityStore } from "../store/useSecurityStore";
 
 export default function UnsavedChangesModal() {
   const pagesOpen = usePageManageStore((s) => s.discardModalOpen);
   const securityOpen = useSecurityStore((s) => s.discardModalOpen);
-  const open = pagesOpen || securityOpen;
-  const returnPage = securityOpen ? "security" : "pages";
+  const editorOpen = useEditorStore((s) => s.discardModalOpen);
+  const open = pagesOpen || securityOpen || editorOpen;
+  const returnPage = editorOpen ? "editor" : securityOpen ? "security" : "pages";
   const resolvePages = usePageManageStore((s) => s.resolveDiscardConfirmation);
   const resolveSecurity = useSecurityStore((s) => s.resolveDiscardConfirmation);
-  const resolveDiscardConfirmation = securityOpen ? resolveSecurity : resolvePages;
+  const resolveEditor = useEditorStore((s) => s.resolveDiscardConfirmation);
+  const resolveDiscardConfirmation = editorOpen
+    ? resolveEditor
+    : securityOpen
+      ? resolveSecurity
+      : resolvePages;
   const continueBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {

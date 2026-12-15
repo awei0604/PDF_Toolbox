@@ -1,4 +1,6 @@
+pub mod font_manager;
 pub mod ghostscript;
+pub mod pdf_editor;
 pub mod pdf_image;
 pub mod qpdf;
 

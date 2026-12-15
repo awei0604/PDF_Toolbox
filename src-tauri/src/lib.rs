@@ -43,6 +43,12 @@ pub fn run() {
             commands::security::inspect_pdf_info,
             commands::pdf_metadata::save_pdf_metadata,
             commands::security::start_security_job,
+            commands::editor::editor_inspect_document,
+            commands::editor::editor_inspect_page,
+            commands::editor::editor_list_fonts,
+            commands::editor::editor_import_font,
+            commands::editor::editor_save_document,
+            commands::editor::editor_read_image_preview,
         ])
         .run(tauri::generate_context!())
         .expect("error while running PDF Toolbox application");
