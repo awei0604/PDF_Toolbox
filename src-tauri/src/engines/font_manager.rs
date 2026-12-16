@@ -555,13 +555,30 @@ pub fn list_available_fonts() -> Vec<FontInfo> {
     }
 
     let mut list: Vec<FontInfo> = by_key.into_values().collect();
-    // Sort: imported first, then CJK-capable fonts, then alphabetical
+    // Sort: imported first, then Traditional Chinese system fonts (msjh/mingliu/kaiu),
+    // then other CJK-capable fonts, then alphabetical.
+    fn font_priority(f: &FontInfo) -> u8 {
+        if matches!(f.source, FontSource::Imported) {
+            return 0;
+        }
+        let lower_path = f.path.to_ascii_lowercase();
+        if lower_path.ends_with("\\msjh.ttc") || lower_path.ends_with("/msjh.ttc") {
+            return 1;
+        }
+        if lower_path.ends_with("\\mingliu.ttc") || lower_path.ends_with("/mingliu.ttc") {
+            return 2;
+        }
+        if lower_path.ends_with("\\kaiu.ttf") || lower_path.ends_with("/kaiu.ttf") {
+            return 3;
+        }
+        if f.supports_cjk {
+            return 4;
+        }
+        5
+    }
     list.sort_by(|a, b| {
-        let a_imp = matches!(a.source, FontSource::Imported);
-        let b_imp = matches!(b.source, FontSource::Imported);
-        b_imp
-            .cmp(&a_imp)
-            .then_with(|| b.supports_cjk.cmp(&a.supports_cjk))
+        font_priority(a)
+            .cmp(&font_priority(b))
             .then_with(|| a.family.to_lowercase().cmp(&b.family.to_lowercase()))
     });
     list
