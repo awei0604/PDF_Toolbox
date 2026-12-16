@@ -151,6 +151,13 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
   const scaleX = canvasSize.width / pdfWidth;
   const scaleY = canvasSize.height / pdfHeight;
 
+  function resolveCssFontFamily(fontPath: string | null | undefined): string | undefined {
+    if (!fontPath) return undefined;
+    const found = fonts.find((f) => f.path === fontPath);
+    if (!found) return undefined;
+    return `"${found.family}", "${found.postscriptName}", sans-serif`;
+  }
+
   // Returns the resize cursor whose double-arrow aligns with the rotated corner-to-center diagonal
   function getRotatedResizeCursor(baseAngleDeg: number, rotDeg: number): string {
     const a = (((baseAngleDeg + rotDeg) % 180) + 180) % 180;
@@ -1128,6 +1135,7 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
                         style={{
                           color: edit ? edit.color : run.color,
                           fontSize: `${Math.max(8, (edit ? edit.fontSize : run.fontSize) * scaleY)}px`,
+                          fontFamily: resolveCssFontFamily(edit?.fontPath),
                         }}
                         onClick={(e) => e.stopPropagation()}
                         onPointerDown={(e) => e.stopPropagation()}
@@ -1148,6 +1156,7 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
                           style={{
                             color: edit.color,
                             fontSize: `${Math.max(8, edit.fontSize * scaleY)}px`,
+                            fontFamily: resolveCssFontFamily(edit.fontPath),
                           }}
                         >
                           {edit.newText}
@@ -1547,6 +1556,7 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
                       ...pos,
                       color: tb.color,
                       fontSize: `${Math.max(8, tb.fontSize * scaleY)}px`,
+                      fontFamily: resolveCssFontFamily(tb.fontPath),
                       textAlign: tb.align,
                       transform: drawRot ? `rotate(${drawRot}deg)` : undefined,
                       pointerEvents: activeTool === "select" ? "auto" : "none",
@@ -1582,6 +1592,7 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
                         style={{
                           color: tb.color,
                           fontSize: `${Math.max(8, tb.fontSize * scaleY)}px`,
+                          fontFamily: resolveCssFontFamily(tb.fontPath),
                           textAlign: tb.align,
                         }}
                         onClick={(e) => e.stopPropagation()}
