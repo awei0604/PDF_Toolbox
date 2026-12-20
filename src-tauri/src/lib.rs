@@ -49,7 +49,11 @@ pub fn run() {
             commands::editor::editor_list_fonts,
             commands::editor::editor_import_font,
             commands::editor::editor_read_font_data,
+            commands::editor::editor_build_clean_page_pdf,
             commands::editor::editor_save_document,
+            commands::office_convert::inspect_office_engine,
+            commands::office_convert::inspect_office_files,
+            commands::office_convert::start_office_to_pdf_batch,
             commands::editor::editor_read_image_preview,
         ])
         .run(tauri::generate_context!())

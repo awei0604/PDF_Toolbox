@@ -81,7 +81,7 @@ export default function HomePage({ isDragging }: HomePageProps) {
             </button>
             <button className="mode-option" onClick={() => setPage("convert")}>
               <div className="mode-option-title">PDF 轉換</div>
-              <div className="mode-option-desc">PDF 與 PNG / JPG 圖片互轉，或擷取內嵌純文字。</div>
+              <div className="mode-option-desc">PDF 與圖片互轉、擷取文字，或將 Word / PowerPoint 轉為 PDF。</div>
             </button>
             <button className="mode-option" onClick={() => setPage("security")}>
               <div className="mode-option-title">PDF 安全</div>

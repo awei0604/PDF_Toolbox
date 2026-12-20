@@ -41,6 +41,8 @@ pub struct EditorTextRun {
     pub font_name: String,
     pub font_size: f32,
     pub matrix_scale: f32,
+    #[serde(default)]
+    pub line_height: f32,
     pub color: String,
     pub is_subset_font: bool,
     pub is_embedded: bool,
@@ -94,6 +96,8 @@ pub struct NativeTextEdit {
     pub font_size: f32,
     #[serde(default = "default_matrix_scale")]
     pub matrix_scale: f32,
+    #[serde(default)]
+    pub line_height: f32,
     pub color: String,
     pub deleted: bool,
 }
@@ -234,6 +238,118 @@ struct PdfFontMeta {
     is_embedded: bool,
     is_identity_h: bool,
     to_unicode: HashMap<u32, String>,
+    /// Glyph advance widths in 1000-unit text space (keyed by char code / CID).
+    widths: HashMap<u32, f32>,
+    /// Default advance width for codes not present in `widths`.
+    default_width: f32,
+}
+
+impl PdfFontMeta {
+    fn width_for_code(&self, code: u32, decoded_char: Option<char>) -> f32 {
+        if let Some(&w) = self.widths.get(&code) {
+            return w;
+        }
+        if let Some(ch) = decoded_char {
+            return estimate_char_width_thousandths(ch, self.default_width);
+        }
+        self.default_width
+    }
+}
+
+fn estimate_char_width_thousandths(ch: char, fallback: f32) -> f32 {
+    let cp = ch as u32;
+    if cp >= 0x2E80 {
+        return 1000.0; // CJK / fullwidth glyphs
+    }
+    match ch {
+        ' ' => 278.0,
+        'i' | 'l' | 'I' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' => 278.0,
+        'f' | 'j' | 'r' | 't' | '(' | ')' | '[' | ']' => 333.0,
+        'm' | 'w' | 'M' | 'W' => 833.0,
+        'A'..='Z' => 667.0,
+        'a'..='z' => 520.0,
+        '0'..='9' => 556.0,
+        '-' | '_' | '/' | '\\' => 420.0,
+        _ => {
+            if fallback > 100.0 && fallback <= 1200.0 {
+                fallback
+            } else {
+                556.0
+            }
+        }
+    }
+}
+
+/// Builds a clean single-page PDF in memory with the specified content-stream operator indices
+/// physically removed, so the Editor preview canvas never shows ghosted original text underneath
+/// modified native text runs.
+pub async fn build_clean_preview_page_pdf(
+    source_path: &Path,
+    page_number: u32,
+    omit_op_indices: &[usize],
+) -> Result<Vec<u8>, String> {
+    if !source_path.is_file() {
+        return Err("找不到指定的 PDF 檔案。".to_string());
+    }
+    let (_tx, cancel) = CancellationToken::pair();
+    let qpdf = QpdfAdapter::new(None);
+    let temp_page = create_temp_pdf_path(&format!("editor-preview-{}", uuid::Uuid::new_v4()))
+        .map_err(|e| format!("無法建立預覽暫存檔：{e}"))?;
+
+    let res = qpdf
+        .execute(
+            QpdfInput::ExtractSinglePageUncompressed {
+                input_path: source_path.to_path_buf(),
+                page_number,
+                output_path: temp_page.clone(),
+            },
+            cancel,
+        )
+        .await;
+    if let Err(err) = res {
+        cleanup_temp_file(&temp_page);
+        return Err(format!("無法擷取預覽頁面：{err}"));
+    }
+
+    let omit_set: HashSet<usize> = omit_op_indices.iter().copied().collect();
+    let bytes_res = tokio::task::spawn_blocking(move || {
+        let mut doc =
+            Document::load(&temp_page).map_err(|e| format!("無法解析預覽頁面 PDF：{e}"))?;
+        cleanup_temp_file(&temp_page);
+
+        let page_id = *doc
+            .get_pages()
+            .get(&1)
+            .ok_or_else(|| "預覽頁面缺少第 1 頁。".to_string())?;
+
+        if !omit_set.is_empty() {
+            let content_bytes = doc
+                .get_page_content(page_id)
+                .map_err(|e| format!("無法讀取預覽頁面內容：{e}"))?;
+            let content = Content::decode(&content_bytes)
+                .map_err(|e| format!("無法解析預覽頁面內容串流：{e}"))?;
+            let filtered: Vec<Operation> = content
+                .operations
+                .into_iter()
+                .enumerate()
+                .filter_map(|(idx, op)| if omit_set.contains(&idx) { None } else { Some(op) })
+                .collect();
+            let encoded = Content { operations: filtered }
+                .encode()
+                .map_err(|e| format!("無法重新編碼預覽頁面內容：{e}"))?;
+            doc.change_page_content(page_id, encoded)
+                .map_err(|e| format!("無法更新預覽頁面內容：{e}"))?;
+        }
+
+        let mut out = Vec::new();
+        doc.save_to(&mut out)
+            .map_err(|e| format!("無法輸出預覽頁面 PDF：{e}"))?;
+        Ok::<Vec<u8>, String>(out)
+    })
+    .await
+    .map_err(|e| format!("預覽頁面建立任務失敗：{e}"))?;
+
+    bytes_res
 }
 
 /// Normalizes a PDF via `qpdf --object-streams=disable` into a managed temp file
@@ -402,19 +518,47 @@ fn extract_page_objects(doc: &Document, page_number: u32) -> Result<EditorPageOb
     // Graphics state tracking
     let mut ctm: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     let mut ctm_stack: Vec<[f32; 6]> = Vec::new();
+    let mut gs_stack: Vec<(f32, f32, f32, f32)> = Vec::new();
     let mut tm: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     let mut tlm: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     let mut current_font_res = String::new();
     let mut current_font_size: f32 = 12.0;
     let mut text_leading: f32 = 14.0;
+    let mut char_space: f32 = 0.0;
+    let mut word_space: f32 = 0.0;
+    let mut horiz_scale: f32 = 100.0;
     let mut fill_color = "#111111".to_string();
 
     for (op_index, op) in content.operations.iter().enumerate() {
         match op.operator.as_str() {
-            "q" => ctm_stack.push(ctm),
+            "q" => {
+                ctm_stack.push(ctm);
+                gs_stack.push((char_space, word_space, horiz_scale, text_leading));
+            }
             "Q" => {
                 if let Some(prev) = ctm_stack.pop() {
                     ctm = prev;
+                }
+                if let Some((tc, tw, tz, tl)) = gs_stack.pop() {
+                    char_space = tc;
+                    word_space = tw;
+                    horiz_scale = tz;
+                    text_leading = tl;
+                }
+            }
+            "Tc" => {
+                if let Some(v) = op.operands.first().and_then(obj_as_f32) {
+                    char_space = v;
+                }
+            }
+            "Tw" => {
+                if let Some(v) = op.operands.first().and_then(obj_as_f32) {
+                    word_space = v;
+                }
+            }
+            "Tz" => {
+                if let Some(v) = op.operands.first().and_then(obj_as_f32) {
+                    horiz_scale = v.max(1.0);
                 }
             }
             "cm" => {
@@ -515,42 +659,49 @@ fn extract_page_objects(doc: &Document, page_number: u32) -> Result<EditorPageOb
             }
             "Tj" | "TJ" | "'" | "\"" => {
                 if op.operator == "'" || op.operator == "\"" {
+                    if op.operator == "\"" && op.operands.len() >= 3 {
+                        if let Some(aw) = obj_as_f32(&op.operands[0]) {
+                            word_space = aw;
+                        }
+                        if let Some(ac) = obj_as_f32(&op.operands[1]) {
+                            char_space = ac;
+                        }
+                    }
                     tlm = multiply_matrix([1.0, 0.0, 0.0, 1.0, 0.0, -text_leading], tlm);
                     tm = tlm;
                 }
                 let font_meta = fonts.get(&current_font_res);
                 let decoded = decode_text_operator(op, font_meta);
+                let tx_advance = compute_text_op_advance(
+                    op,
+                    font_meta,
+                    current_font_size,
+                    char_space,
+                    word_space,
+                    horiz_scale,
+                );
                 if !decoded.trim().is_empty() {
                     let combined = multiply_matrix(tm, ctm);
                     let x = combined[4];
                     let y = combined[5];
-                    let scale_y = (combined[2] * combined[2] + combined[3] * combined[3]).sqrt().max(0.01);
+                    let scale_x =
+                        (combined[0] * combined[0] + combined[1] * combined[1]).sqrt().max(0.01);
+                    let scale_y =
+                        (combined[2] * combined[2] + combined[3] * combined[3]).sqrt().max(0.01);
                     let effective_size = (current_font_size * scale_y).max(4.0);
-                    let char_count = decoded.chars().count().max(1) as f32;
-                    let cjk_ratio = decoded
+                    let raw_width = tx_advance.abs() * scale_x;
+                    let fallback_w = decoded
                         .chars()
-                        .filter(|c| (*c as u32) > 0x2E80)
-                        .count() as f32
-                        / char_count;
-                    let avg_glyph_factor = 0.68 * (1.0 - cjk_ratio) + 1.08 * cjk_ratio;
-                    // Account for TJ kerning/spacing adjustments
-                    let mut tj_extra_thousandths: f32 = 0.0;
-                    if op.operator == "TJ" {
-                        if let Some(Object::Array(items)) = op.operands.first() {
-                            for item in items {
-                                if let Some(adj) = obj_as_f32(item) {
-                                    tj_extra_thousandths += -adj;
-                                }
-                            }
-                        }
-                    }
-                    let tj_extra_pt = (tj_extra_thousandths / 1000.0) * effective_size;
-                    let est_width = (char_count * effective_size * avg_glyph_factor
-                        + tj_extra_pt.max(0.0)
-                        + effective_size * 0.4)
-                        .max(effective_size);
+                        .map(|c| estimate_char_width_thousandths(c, 556.0) / 1000.0)
+                        .sum::<f32>()
+                        * effective_size;
+                    let est_width = if raw_width > 0.5 {
+                        raw_width
+                    } else {
+                        fallback_w.max(effective_size * 0.4)
+                    };
                     let descent = effective_size * 0.22;
-                    let est_height = effective_size * 1.28;
+                    let est_height = effective_size * 1.18;
 
                     let (font_name, is_subset, is_embedded) = match font_meta {
                         Some(m) => (m.base_font.clone(), m.is_subset, m.is_embedded),
@@ -579,12 +730,18 @@ fn extract_page_objects(doc: &Document, page_number: u32) -> Result<EditorPageOb
                         font_name,
                         font_size: (effective_size * 10.0).round() / 10.0,
                         matrix_scale: scale_y,
+                        line_height: (effective_size * 1.25 * 10.0).round() / 10.0,
                         color: fill_color.clone(),
                         is_subset_font: is_subset,
                         is_embedded,
                         editable: true,
                         editability_note,
                     });
+                }
+                // Advance the text matrix horizontally per PDF spec so consecutive Tj/TJ ops
+                // without an explicit Td/Tm do not collapse onto the same X coordinate.
+                if tx_advance.abs() > 0.0 {
+                    tm = multiply_matrix([1.0, 0.0, 0.0, 1.0, tx_advance, 0.0], tm);
                 }
             }
             "Do" => {
@@ -616,7 +773,7 @@ fn extract_page_objects(doc: &Document, page_number: u32) -> Result<EditorPageOb
         }
     }
 
-    let merged_text_runs = merge_text_runs_by_line(text_runs);
+    let merged_text_runs = group_text_runs_into_blocks(text_runs);
     let is_scanned_page = merged_text_runs.is_empty() && !images.is_empty();
 
     Ok(EditorPageObjects {
@@ -630,30 +787,134 @@ fn extract_page_objects(doc: &Document, page_number: u32) -> Result<EditorPageOb
     })
 }
 
-/// Groups fragmented `Tj`/`TJ` text runs on the same horizontal baseline into whole-line runs.
-fn merge_text_runs_by_line(mut runs: Vec<EditorTextRun>) -> Vec<EditorTextRun> {
+/// Computes horizontal displacement (in text-space units) caused by a text-showing operator
+/// using the font's real `/Widths` or `/W` metrics, `Tc`, `Tw`, `Tz`, and `TJ` kerning adjustments.
+fn compute_text_op_advance(
+    op: &Operation,
+    font_meta: Option<&PdfFontMeta>,
+    font_size: f32,
+    char_space: f32,
+    word_space: f32,
+    horiz_scale: f32,
+) -> f32 {
+    let tz = horiz_scale / 100.0;
+    let measure_bytes = |bytes: &[u8]| -> f32 {
+        let mut total = 0.0_f32;
+        if let Some(meta) = font_meta {
+            if meta.is_identity_h && bytes.len() >= 2 && bytes.len().is_multiple_of(2) {
+                for chunk in bytes.as_chunks::<2>().0 {
+                    let code = u16::from_be_bytes(*chunk) as u32;
+                    let ch = meta.to_unicode.get(&code).and_then(|s| s.chars().next());
+                    let w = meta.width_for_code(code, ch);
+                    let space_extra = if code == 0x20 || ch == Some(' ') {
+                        word_space
+                    } else {
+                        0.0
+                    };
+                    total += ((w / 1000.0) * font_size + char_space + space_extra) * tz;
+                }
+                return total;
+            }
+            for &b in bytes {
+                let code = b as u32;
+                let ch = meta
+                    .to_unicode
+                    .get(&code)
+                    .and_then(|s| s.chars().next())
+                    .or_else(|| {
+                        if (0x20..=0x7E).contains(&b) {
+                            Some(b as char)
+                        } else {
+                            None
+                        }
+                    });
+                let w = meta.width_for_code(code, ch);
+                let space_extra = if b == b' ' { word_space } else { 0.0 };
+                total += ((w / 1000.0) * font_size + char_space + space_extra) * tz;
+            }
+            return total;
+        }
+        // No font metadata: fall back to printable ASCII/UTF-8 estimation.
+        for &b in bytes {
+            let ch = if (0x20..=0x7E).contains(&b) {
+                b as char
+            } else {
+                ' '
+            };
+            let w = estimate_char_width_thousandths(ch, 556.0);
+            let space_extra = if b == b' ' { word_space } else { 0.0 };
+            total += ((w / 1000.0) * font_size + char_space + space_extra) * tz;
+        }
+        total
+    };
+
+    match op.operator.as_str() {
+        "Tj" | "'" => {
+            if let Some(Object::String(bytes, _)) = op.operands.first() {
+                measure_bytes(bytes)
+            } else {
+                0.0
+            }
+        }
+        "\"" => {
+            if let Some(Object::String(bytes, _)) = op.operands.get(2) {
+                measure_bytes(bytes)
+            } else {
+                0.0
+            }
+        }
+        "TJ" => {
+            let mut total = 0.0_f32;
+            if let Some(Object::Array(items)) = op.operands.first() {
+                for item in items {
+                    if let Object::String(bytes, _) = item {
+                        total += measure_bytes(bytes);
+                    } else if let Some(adj) = obj_as_f32(item) {
+                        total += (-adj / 1000.0) * font_size * tz;
+                    }
+                }
+            }
+            total
+        }
+        _ => 0.0,
+    }
+}
+
+/// Two-stage layout-aware text block grouping:
+/// 1. Strictly merges adjacent glyphs/words on the same baseline only when gaps are word-sized,
+///    preserving separate columns, table cells, and distinct same-line headings as independent blocks.
+/// 2. Merges consecutive vertically-stacked lines into complete paragraph blocks when font, size,
+///    color, line spacing, and alignment indicate a single flowing paragraph without column collisions.
+fn group_text_runs_into_blocks(mut runs: Vec<EditorTextRun>) -> Vec<EditorTextRun> {
     if runs.len() <= 1 {
         return runs;
     }
-    // Sort top-to-bottom (descending y), then left-to-right (ascending x)
+
+    // --- Stage 1: Same-line tight word/segment merge ---
     runs.sort_by(|a, b| {
         b.y.partial_cmp(&a.y)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
     });
 
-    let mut lines: Vec<Vec<EditorTextRun>> = Vec::new();
+    let mut line_groups: Vec<Vec<EditorTextRun>> = Vec::new();
     for run in runs {
-        let tol = (run.font_size * 0.45).max(3.0);
-        if let Some(line) = lines.iter_mut().find(|l| (l[0].y - run.y).abs() <= tol) {
+        let base_tol = (run.font_size * 0.35).max(1.5);
+        if let Some(line) = line_groups.iter_mut().find(|l| {
+            let ref_run = &l[0];
+            let fs_tol = (ref_run.font_size * 0.15).max(1.5);
+            (ref_run.y - run.y).abs() <= base_tol
+                && (ref_run.font_size - run.font_size).abs() <= fs_tol
+                && ref_run.color == run.color
+        }) {
             line.push(run);
         } else {
-            lines.push(vec![run]);
+            line_groups.push(vec![run]);
         }
     }
 
-    let mut merged = Vec::new();
-    for mut line in lines {
+    let mut line_segments: Vec<EditorTextRun> = Vec::new();
+    for mut line in line_groups {
         line.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
         let mut iter = line.into_iter();
         let Some(mut acc) = iter.next() else {
@@ -662,28 +923,167 @@ fn merge_text_runs_by_line(mut runs: Vec<EditorTextRun>) -> Vec<EditorTextRun> {
         for next in iter {
             let acc_right = acc.x + acc.width;
             let gap = next.x - acc_right;
-            // Merge into the same line unless there is a very large column gap
-            if gap <= acc.font_size * 5.0 {
-                if gap > acc.font_size * 0.25 && !acc.text.ends_with(' ') && !next.text.starts_with(' ') {
+            let max_word_gap = (acc.font_size.min(next.font_size) * 1.15).max(4.0);
+            let min_overlap_gap = -acc.font_size.min(next.font_size) * 0.4;
+            let same_style = acc.color == next.color
+                && (acc.font_size - next.font_size).abs() <= (acc.font_size * 0.15).max(1.5);
+
+            if same_style && gap >= min_overlap_gap && gap <= max_word_gap {
+                if gap > acc.font_size * 0.22
+                    && !acc.text.ends_with(' ')
+                    && !next.text.starts_with(' ')
+                {
                     acc.text.push(' ');
                 }
                 acc.text.push_str(&next.text);
                 let new_right = acc_right.max(next.x + next.width);
+                let new_top = (acc.y + acc.height).max(next.y + next.height);
+                acc.y = acc.y.min(next.y);
                 acc.width = (new_right - acc.x).max(acc.width);
-                acc.height = acc.height.max(next.height);
+                acc.height = (new_top - acc.y).max(acc.height);
                 acc.op_indices.extend(next.op_indices);
                 acc.is_subset_font = acc.is_subset_font || next.is_subset_font;
                 if acc.editability_note.is_none() {
                     acc.editability_note = next.editability_note;
                 }
             } else {
-                merged.push(acc);
+                line_segments.push(acc);
                 acc = next;
             }
         }
-        merged.push(acc);
+        line_segments.push(acc);
     }
-    merged
+
+    // --- Stage 2: Multi-line paragraph block merge ---
+    line_segments.sort_by(|a, b| {
+        let a_top = a.y + a.height;
+        let b_top = b.y + b.height;
+        b_top
+            .partial_cmp(&a_top)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
+    });
+
+    struct BlockAcc {
+        run: EditorTextRun,
+        first_line_x: f32,
+        last_line_top: f32,
+        last_line_x: f32,
+        last_line_right: f32,
+        line_count: usize,
+        leading_sum: f32,
+    }
+
+    let mut blocks: Vec<BlockAcc> = Vec::new();
+    for seg in line_segments {
+        let seg_top = seg.y + seg.height;
+        let seg_right = seg.x + seg.width;
+        let seg_center = (seg.x + seg_right) / 2.0;
+
+        let mut best_idx: Option<usize> = None;
+        let mut best_dy = f32::MAX;
+        for (idx, b) in blocks.iter().enumerate() {
+            let ref_fs = b.run.font_size.max(seg.font_size);
+            let fs_tol = (ref_fs * 0.12).max(1.0);
+            if (b.run.font_size - seg.font_size).abs() > fs_tol {
+                continue;
+            }
+            if b.run.color != seg.color {
+                continue;
+            }
+            if b.run.font_name != seg.font_name
+                && b.run.font_resource_name != seg.font_resource_name
+            {
+                continue;
+            }
+            let dy = b.last_line_top - seg_top;
+            let min_dy = ref_fs * 0.95;
+            let max_dy = ref_fs * 1.85;
+            if dy < min_dy || dy > max_dy {
+                continue;
+            }
+            if b.line_count >= 2 {
+                let avg_lead = b.leading_sum / ((b.line_count - 1) as f32);
+                if (dy - avg_lead).abs() > (ref_fs * 0.45).max(3.0) {
+                    continue;
+                }
+            }
+            let overlap = b.run.x + b.run.width - seg.x;
+            let rev_overlap = seg_right - b.run.x;
+            if overlap <= 0.0 || rev_overlap <= 0.0 {
+                continue;
+            }
+            let b_center = (b.last_line_x + b.last_line_right) / 2.0;
+            let left_ok = (b.last_line_x - seg.x).abs() <= ref_fs * 2.2
+                || (b.first_line_x - seg.x).abs() <= ref_fs * 2.2;
+            let center_ok = (b_center - seg_center).abs() <= ref_fs * 1.0;
+            let right_ok = (b.last_line_right - seg_right).abs() <= ref_fs * 1.0;
+            if !(left_ok || center_ok || right_ok) {
+                continue;
+            }
+            let block_same_band_conflict = blocks.iter().enumerate().any(|(oi, ob)| {
+                if oi == idx {
+                    return false;
+                }
+                let ob_top = ob.last_line_top;
+                if (ob_top - seg_top).abs() > ref_fs * 0.45 {
+                    return false;
+                }
+                let left_bound = b.run.x.min(seg.x);
+                let right_bound = (b.run.x + b.run.width).max(seg_right);
+                let ob_right = ob.run.x + ob.run.width;
+                ob.run.x < right_bound && ob_right > left_bound
+            });
+            if block_same_band_conflict {
+                continue;
+            }
+
+            if dy < best_dy {
+                best_dy = dy;
+                best_idx = Some(idx);
+            }
+        }
+
+        if let Some(idx) = best_idx {
+            let b = &mut blocks[idx];
+            let dy = b.last_line_top - seg_top;
+            let new_x = b.run.x.min(seg.x);
+            let new_right = (b.run.x + b.run.width).max(seg_right);
+            let new_y = b.run.y.min(seg.y);
+            let new_top = (b.run.y + b.run.height).max(seg_top);
+
+            b.run.text.push('\n');
+            b.run.text.push_str(&seg.text);
+            b.run.x = new_x;
+            b.run.y = new_y;
+            b.run.width = new_right - new_x;
+            b.run.height = new_top - new_y;
+            b.run.op_indices.extend(seg.op_indices);
+            b.run.is_subset_font = b.run.is_subset_font || seg.is_subset_font;
+            if b.run.editability_note.is_none() {
+                b.run.editability_note = seg.editability_note;
+            }
+            b.leading_sum += dy;
+            b.line_count += 1;
+            b.last_line_top = seg_top;
+            b.last_line_x = seg.x;
+            b.last_line_right = seg_right;
+            b.run.line_height =
+                ((b.leading_sum / ((b.line_count - 1) as f32)) * 10.0).round() / 10.0;
+        } else {
+            blocks.push(BlockAcc {
+                first_line_x: seg.x,
+                last_line_top: seg_top,
+                last_line_x: seg.x,
+                last_line_right: seg_right,
+                line_count: 1,
+                leading_sum: 0.0,
+                run: seg,
+            });
+        }
+    }
+
+    blocks.into_iter().map(|b| b.run).collect()
 }
 
 /// Applies page composition (reorder/rotate/duplicate/delete/insert) plus all native edits,
@@ -1050,10 +1450,19 @@ fn apply_edits_to_lopdf(
                 rewritten_base_ops = Some(base_ops);
             }
 
-            // 2.5 Draw modified native text runs in clean identity CTM with fallback splitting
+            // 2.5 Draw modified native text runs (single or multi-line paragraph blocks) in clean identity CTM
             for te in deferred_native_texts {
                 let (r, g, b) = parse_hex_color(&te.color);
-                let baseline_y = te.y + te.font_size * 0.22;
+                let lines: Vec<&str> = te.new_text.split('\n').collect();
+                let line_step = if te.line_height > te.font_size * 0.8 {
+                    te.line_height
+                } else {
+                    te.font_size * 1.25
+                };
+                // Anchor the last line at `te.y + descent`, so multi-line blocks grow upward
+                // cleanly matching the original block's top baseline.
+                let first_baseline_y =
+                    te.y + te.font_size * 0.22 + ((lines.len().saturating_sub(1)) as f32) * line_step;
                 let chosen_fp = te
                     .font_path
                     .as_deref()
@@ -1063,58 +1472,64 @@ fn apply_edits_to_lopdf(
                         None
                     });
 
-                if let Some(fp) = chosen_fp {
-                    emit_text_with_font_fallback(
-                        &mut doc,
-                        page_id,
-                        page_num,
-                        &mut overlay_ops,
-                        &te.new_text,
-                        te.x,
-                        baseline_y,
-                        te.font_size,
-                        (r, g, b),
-                        fp,
-                        fallback_cjk_font_path.as_deref(),
-                        "left",
-                        0.0,
-                        0.0,
-                        &mut font_cache,
-                        &mut embedded_font_ids,
-                        &mut warnings,
-                    )?;
-                } else {
-                    let res_name = ensure_page_helvetica(&mut doc, page_id)?;
-                    overlay_ops.push(Operation::new("q", vec![]));
-                    overlay_ops.push(Operation::new(
-                        "rg",
-                        vec![Object::Real(r), Object::Real(g), Object::Real(b)],
-                    ));
-                    overlay_ops.push(Operation::new("BT", vec![]));
-                    overlay_ops.push(Operation::new(
-                        "Tf",
-                        vec![Object::Name(res_name.into_bytes()), Object::Real(te.font_size)],
-                    ));
-                    overlay_ops.push(Operation::new(
-                        "Tm",
-                        vec![
-                            Object::Real(1.0),
-                            Object::Real(0.0),
-                            Object::Real(0.0),
-                            Object::Real(1.0),
-                            Object::Real(te.x),
-                            Object::Real(baseline_y),
-                        ],
-                    ));
-                    overlay_ops.push(Operation::new(
-                        "Tj",
-                        vec![Object::String(
-                            te.new_text.as_bytes().to_vec(),
-                            StringFormat::Literal,
-                        )],
-                    ));
-                    overlay_ops.push(Operation::new("ET", vec![]));
-                    overlay_ops.push(Operation::new("Q", vec![]));
+                for (line_idx, line) in lines.iter().enumerate() {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let line_y = first_baseline_y - (line_idx as f32) * line_step;
+                    if let Some(fp) = chosen_fp {
+                        emit_text_with_font_fallback(
+                            &mut doc,
+                            page_id,
+                            page_num,
+                            &mut overlay_ops,
+                            line,
+                            te.x,
+                            line_y,
+                            te.font_size,
+                            (r, g, b),
+                            fp,
+                            fallback_cjk_font_path.as_deref(),
+                            "left",
+                            0.0,
+                            0.0,
+                            &mut font_cache,
+                            &mut embedded_font_ids,
+                            &mut warnings,
+                        )?;
+                    } else {
+                        let res_name = ensure_page_helvetica(&mut doc, page_id)?;
+                        overlay_ops.push(Operation::new("q", vec![]));
+                        overlay_ops.push(Operation::new(
+                            "rg",
+                            vec![Object::Real(r), Object::Real(g), Object::Real(b)],
+                        ));
+                        overlay_ops.push(Operation::new("BT", vec![]));
+                        overlay_ops.push(Operation::new(
+                            "Tf",
+                            vec![Object::Name(res_name.into_bytes()), Object::Real(te.font_size)],
+                        ));
+                        overlay_ops.push(Operation::new(
+                            "Tm",
+                            vec![
+                                Object::Real(1.0),
+                                Object::Real(0.0),
+                                Object::Real(0.0),
+                                Object::Real(1.0),
+                                Object::Real(te.x),
+                                Object::Real(line_y),
+                            ],
+                        ));
+                        overlay_ops.push(Operation::new(
+                            "Tj",
+                            vec![Object::String(
+                                line.as_bytes().to_vec(),
+                                StringFormat::Literal,
+                            )],
+                        ));
+                        overlay_ops.push(Operation::new("ET", vec![]));
+                        overlay_ops.push(Operation::new("Q", vec![]));
+                    }
                 }
             }
 
@@ -2276,6 +2691,7 @@ fn resolve_page_fonts(doc: &Document, page_id: ObjectId) -> HashMap<String, PdfF
 
         let is_embedded = check_font_embedded(doc, fdict);
         let to_unicode = parse_font_tounicode(doc, fdict);
+        let (widths, default_width) = parse_font_widths(doc, fdict);
 
         out.insert(
             res_name,
@@ -2285,10 +2701,95 @@ fn resolve_page_fonts(doc: &Document, page_id: ObjectId) -> HashMap<String, PdfF
                 is_embedded,
                 is_identity_h,
                 to_unicode,
+                widths,
+                default_width,
             },
         );
     }
     out
+}
+
+/// Parses glyph advance widths (in 1000-unit text space) from either simple fonts
+/// (`/FirstChar` + `/Widths`) or composite Type0 fonts (`/DescendantFonts[0]` `/DW` + `/W`).
+fn parse_font_widths(doc: &Document, fdict: &lopdf::Dictionary) -> (HashMap<u32, f32>, f32) {
+    let mut map = HashMap::new();
+    let mut default_w = 556.0_f32;
+
+    // 1. Simple font (/FirstChar + /Widths)
+    if let (Ok(first_char), Ok(widths_obj)) = (
+        fdict.get(b"FirstChar").and_then(Object::as_i64),
+        fdict.get(b"Widths"),
+    ) {
+        if let Some(arr) = resolve_array(doc, widths_obj) {
+            for (i, item) in arr.iter().enumerate() {
+                if let Some(w) = obj_as_f32(item) {
+                    map.insert((first_char.max(0) as u32) + (i as u32), w);
+                }
+            }
+            return (map, default_w);
+        }
+    }
+
+    // 2. Composite Type0 font (/DescendantFonts -> [CIDFont] -> /DW, /W)
+    if let Ok(desc_obj) = fdict.get(b"DescendantFonts") {
+        if let Some(desc_arr) = resolve_array(doc, desc_obj) {
+            if let Some(first_desc) = desc_arr.first() {
+                let cid_dict = match first_desc {
+                    Object::Dictionary(d) => Some(d),
+                    Object::Reference(id) => doc.get_object(*id).and_then(Object::as_dict).ok(),
+                    _ => None,
+                };
+                if let Some(cd) = cid_dict {
+                    default_w = cd
+                        .get(b"DW")
+                        .ok()
+                        .and_then(obj_as_f32)
+                        .unwrap_or(1000.0);
+                    if let Ok(w_obj) = cd.get(b"W") {
+                        if let Some(w_arr) = resolve_array(doc, w_obj) {
+                            let mut i = 0;
+                            while i < w_arr.len() {
+                                let Some(start_cid) =
+                                    w_arr[i].as_i64().ok().map(|v| v.max(0) as u32)
+                                else {
+                                    break;
+                                };
+                                if i + 1 >= w_arr.len() {
+                                    break;
+                                }
+                                if let Some(sub_arr) = resolve_array(doc, &w_arr[i + 1]) {
+                                    // Format: [c [w1 w2 ...]]
+                                    for (offset, item) in sub_arr.iter().enumerate() {
+                                        if let Some(w) = obj_as_f32(item) {
+                                            map.insert(start_cid + (offset as u32), w);
+                                        }
+                                    }
+                                    i += 2;
+                                } else if i + 2 < w_arr.len() {
+                                    // Format: [c_first c_last w]
+                                    if let (Ok(end_cid), Some(w)) =
+                                        (w_arr[i + 1].as_i64(), obj_as_f32(&w_arr[i + 2]))
+                                    {
+                                        let end_u = end_cid.max(start_cid as i64) as u32;
+                                        let capped = end_u.min(start_cid.saturating_add(4096));
+                                        for c in start_cid..=capped {
+                                            map.insert(c, w);
+                                        }
+                                    }
+                                    i += 3;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    return (map, default_w);
+                }
+            }
+        }
+    }
+
+    (map, default_w)
 }
 
 fn check_font_embedded(doc: &Document, fdict: &lopdf::Dictionary) -> bool {
@@ -2676,6 +3177,7 @@ mod tests {
                 font_path: None,
                 font_size: 14.0,
                 matrix_scale: 1.0,
+                line_height: 0.0,
                 color: "#1D4ED8".to_string(),
                 deleted: false,
             }],
@@ -3091,6 +3593,204 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn create_layout_test_pdf(path: &Path) {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let f_helv = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let f_times = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Times-Roman",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => f_helv, "F2" => f_times },
+        });
+        let ops = vec![
+            // 1. Heading (different font size & font)
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F2".into(), 18.into()]),
+            Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 50.into(), 780.into()]),
+            Operation::new("Tj", vec![Object::string_literal("Document Title")]),
+            Operation::new("ET", vec![]),
+            // 2. Two independent blocks on the SAME horizontal row (wide gap!)
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F1".into(), 12.into()]),
+            Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 50.into(), 740.into()]),
+            Operation::new("Tj", vec![Object::string_literal("Left Header")]),
+            Operation::new("ET", vec![]),
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F1".into(), 12.into()]),
+            Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 420.into(), 740.into()]),
+            Operation::new("Tj", vec![Object::string_literal("2026-12-20")]),
+            Operation::new("ET", vec![]),
+            // 3. Multi-line flowing paragraph (normal 15pt leading for 12pt font)
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F1".into(), 12.into()]),
+            Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 50.into(), 680.into()]),
+            Operation::new("Tj", vec![Object::string_literal("Paragraph line one starts here.")]),
+            Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 50.into(), 665.into()]),
+            Operation::new("Tj", vec![Object::string_literal("Paragraph line two continues here.")]),
+            Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 50.into(), 650.into()]),
+            Operation::new("Tj", vec![Object::string_literal("Paragraph line three ends here.")]),
+            Operation::new("ET", vec![]),
+            // 4. Second paragraph separated by large vertical gap (must stay distinct!)
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F1".into(), 12.into()]),
+            Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 50.into(), 600.into()]),
+            Operation::new("Tj", vec![Object::string_literal("Separate second paragraph.")]),
+            Operation::new("ET", vec![]),
+            // 5. Two-column layout (must merge vertically within each column, NOT horizontally!)
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F1".into(), 11.into()]),
+            Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 50.into(), 520.into()]),
+            Operation::new("Tj", vec![Object::string_literal("Col A line one")]),
+            Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 50.into(), 506.into()]),
+            Operation::new("Tj", vec![Object::string_literal("Col A line two")]),
+            Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 320.into(), 520.into()]),
+            Operation::new("Tj", vec![Object::string_literal("Col B line one")]),
+            Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 320.into(), 506.into()]),
+            Operation::new("Tj", vec![Object::string_literal("Col B line two")]),
+            Operation::new("ET", vec![]),
+        ];
+        let content_id =
+            doc.add_object(Stream::new(dictionary! {}, Content { operations: ops }.encode().unwrap()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        doc.save(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn layout_aware_grouping_and_clean_preview_remove_ghost_text() {
+        let dir = std::env::temp_dir().join(format!("pdf-layout-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("layout.pdf");
+        create_layout_test_pdf(&src);
+
+        let page_objs = inspect_editor_page(&src, 1).await.unwrap();
+        let texts: Vec<&str> = page_objs.text_runs.iter().map(|r| r.text.as_str()).collect();
+
+        // 1. Heading stays distinct
+        assert!(texts.contains(&"Document Title"), "missing heading: {texts:?}");
+        // 2. Same-line wide-gap blocks stay INDEPENDENT (never merged!)
+        assert!(texts.contains(&"Left Header"), "Left Header merged unexpectedly: {texts:?}");
+        assert!(texts.contains(&"2026-12-20"), "Date merged unexpectedly: {texts:?}");
+        // 3. Multi-line flowing paragraph merges into 1 coherent block
+        let para_block = page_objs
+            .text_runs
+            .iter()
+            .find(|r| r.text.contains("Paragraph line one"))
+            .expect("missing paragraph block");
+        assert!(
+            para_block.text.contains("Paragraph line two")
+                && para_block.text.contains("Paragraph line three"),
+            "paragraph lines did not merge: {:?}",
+            para_block.text
+        );
+        assert_eq!(para_block.op_indices.len(), 3);
+        assert!(para_block.line_height > 12.0 && para_block.line_height < 20.0);
+        // 4. Separate paragraph stays distinct
+        assert!(
+            texts.contains(&"Separate second paragraph."),
+            "second paragraph merged unexpectedly: {texts:?}"
+        );
+        // 5. Multi-column blocks merge vertically per column, NEVER horizontally across columns
+        let col_a = page_objs
+            .text_runs
+            .iter()
+            .find(|r| r.text.contains("Col A line one"))
+            .expect("missing Col A");
+        assert!(col_a.text.contains("Col A line two"));
+        assert!(!col_a.text.contains("Col B"), "columns merged horizontally: {:?}", col_a.text);
+        let col_b = page_objs
+            .text_runs
+            .iter()
+            .find(|r| r.text.contains("Col B line one"))
+            .expect("missing Col B");
+        assert!(col_b.text.contains("Col B line two"));
+        assert!(!col_b.text.contains("Col A"), "columns merged horizontally: {:?}", col_b.text);
+
+        // 6. Clean preview PDF physically removes ALL 3 ops of the edited paragraph block
+        //    with ZERO ghosting, while leaving untouched blocks intact.
+        let clean_bytes = build_clean_preview_page_pdf(&src, 1, &para_block.op_indices)
+            .await
+            .unwrap();
+        let clean_path = dir.join("clean_preview.pdf");
+        std::fs::write(&clean_path, &clean_bytes).unwrap();
+        let clean_objs = inspect_editor_page(&clean_path, 1).await.unwrap();
+        let clean_texts: Vec<&str> = clean_objs.text_runs.iter().map(|r| r.text.as_str()).collect();
+        assert!(
+            !clean_texts.iter().any(|t| t.contains("Paragraph line")),
+            "ghost text remained in clean preview: {clean_texts:?}"
+        );
+        assert!(clean_texts.contains(&"Document Title"));
+        assert!(clean_texts.contains(&"Left Header"));
+        assert!(clean_texts.contains(&"Col A line one\nCol A line two"));
+
+        // 7. Multi-line native paragraph edit saves and reloads cleanly.
+        let out_edited = dir.join("edited_para.pdf");
+        save_editor_document(EditorSavePayload {
+            source_path: src.to_string_lossy().to_string(),
+            output_path: out_edited.to_string_lossy().to_string(),
+            page_plan: None,
+            text_edits: vec![NativeTextEdit {
+                page_number: 1,
+                op_index: para_block.op_index,
+                op_indices: para_block.op_indices.clone(),
+                x: para_block.x,
+                y: para_block.y,
+                new_text: "Updated Line 1\nUpdated Line 2".to_string(),
+                font_path: None,
+                font_size: para_block.font_size,
+                matrix_scale: para_block.matrix_scale,
+                line_height: para_block.line_height,
+                color: "#1D4ED8".to_string(),
+                deleted: false,
+            }],
+            image_edits: vec![],
+            added_texts: vec![],
+            added_images: vec![],
+            added_shapes: vec![],
+            added_annotations: vec![],
+        })
+        .await
+        .unwrap();
+
+        let edited_objs = inspect_editor_page(&out_edited, 1).await.unwrap();
+        let edited_all = edited_objs
+            .text_runs
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n---\n");
+        assert!(edited_all.contains("Updated Line 1"), "missing Updated Line 1: {edited_all}");
+        assert!(edited_all.contains("Updated Line 2"), "missing Updated Line 2: {edited_all}");
+        assert!(!edited_all.contains("Paragraph line one"), "old text lingered: {edited_all}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     #[ignore]
     async fn generate_pdfjs_verification_outputs() {
@@ -3255,6 +3955,7 @@ mod tests {
                 font_path: None,
                 font_size: target.font_size,
                 matrix_scale: target.matrix_scale,
+                line_height: 0.0,
                 color: "#1D4ED8".to_string(),
                 deleted: false,
             }],

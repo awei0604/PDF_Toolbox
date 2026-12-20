@@ -2,6 +2,7 @@ pub mod compress;
 pub mod convert;
 pub mod editor;
 pub mod merge_split;
+pub mod office_convert;
 pub mod page_manage;
 pub mod pdf_metadata;
 pub mod security;

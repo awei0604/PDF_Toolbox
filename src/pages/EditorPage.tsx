@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import * as pdfjsLib from "pdfjs-dist";
+import type { PDFDocumentProxy } from "pdfjs-dist";
 import CustomSelect from "../components/CustomSelect";
 import PageThumbnailCard from "../components/PageThumbnailCard";
 import ScrubNumberInput from "../components/ScrubNumberInput";
@@ -150,7 +152,10 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
     orig: { top: number; right: number; bottom: number; left: number };
     cur: { top: number; right: number; bottom: number; left: number };
   } | null>(null);
-  const [pdfjsLines, setPdfjsLines] = useState<Array<{ y: number; minX: number; maxX: number }>>([]);
+  const [pdfjsItems, setPdfjsItems] = useState<
+    Array<{ x: number; y: number; width: number; height: number }>
+  >([]);
+  const cleanPagePdfCacheRef = useRef<Map<string, Uint8Array>>(new Map());
   const [drawShapeState, setDrawShapeState] = useState<{
     kind: "rect" | "line" | "ellipse";
     startX: number;
@@ -201,6 +206,28 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
     ? pageObjects[getEditorPageCacheKey(currentPageEntry.docId, currentPageEntry.sourcePage)]
     : undefined;
   const activePageId = currentPageEntry?.id ?? "";
+  // Collect all omitted content-stream op indices on the active page so the underlying
+  // PDF.js canvas physically excludes original text/images that have been edited or deleted.
+  const omittedOpIndices = useMemo(() => {
+    if (!activePageId) return [] as number[];
+    const set = new Set<number>();
+    for (const te of Object.values(edits.textEdits)) {
+      if (te.pageId === activePageId) {
+        if (te.opIndices && te.opIndices.length > 0) {
+          for (const idx of te.opIndices) set.add(idx);
+        } else {
+          set.add(te.opIndex);
+        }
+      }
+    }
+    for (const ie of Object.values(edits.imageEdits)) {
+      if (ie.pageId === activePageId && ie.deleted) {
+        set.add(ie.opIndex);
+      }
+    }
+    return Array.from(set).sort((a, b) => a - b);
+  }, [activePageId, edits.textEdits, edits.imageEdits]);
+  const omittedOpIndicesKey = omittedOpIndices.join(",");
   const effectiveRotation = currentPageEntry
     ? ((currentPageObj?.rotation ?? 0) + currentPageEntry.rotationDelta) % 360
     : 0;
@@ -805,7 +832,9 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
     setSelected,
   ]);
 
-  // Render active PDF page via PDF.js (supports external inserted docs & rotationDelta)
+  // Render active PDF page via PDF.js.
+  // When any native text/image on this page is edited or deleted, fetch a clean single-page PDF
+  // with those operators physically removed so original text never ghosts beneath the new preview.
   useEffect(() => {
     if (!currentPageEntry || !canvasRef.current) return;
     const docMeta = loadedDocs[currentPageEntry.docId];
@@ -813,13 +842,51 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
 
     let cancelled = false;
     let renderTask: { cancel: () => void; promise: Promise<void> } | null = null;
+    let ownedCleanDoc: PDFDocumentProxy | null = null;
 
     async function render() {
       try {
         setRenderError(null);
-        const pdfDoc = await acquirePdfDocument(currentPageEntry!.docId, docMeta.sizeBytes);
+        let pdfDoc: PDFDocumentProxy;
+        let renderPageNum = currentPageEntry!.sourcePage;
+
+        if (omittedOpIndices.length > 0) {
+          const cacheKey = `${currentPageEntry!.sourcePath}::${currentPageEntry!.sourcePage}::${omittedOpIndicesKey}`;
+          let cleanBytes = cleanPagePdfCacheRef.current.get(cacheKey);
+          if (!cleanBytes) {
+            const raw = await invoke<number[]>("editor_build_clean_page_pdf", {
+              path: currentPageEntry!.sourcePath,
+              pageNumber: currentPageEntry!.sourcePage,
+              omitOpIndices: omittedOpIndices,
+            });
+            cleanBytes = new Uint8Array(raw);
+            // Bounded LRU cache (max 20 entries)
+            if (cleanPagePdfCacheRef.current.size >= 20) {
+              const oldestKey = cleanPagePdfCacheRef.current.keys().next().value;
+              if (oldestKey) cleanPagePdfCacheRef.current.delete(oldestKey);
+            }
+            cleanPagePdfCacheRef.current.set(cacheKey, cleanBytes);
+          } else {
+            // Refresh LRU recency
+            cleanPagePdfCacheRef.current.delete(cacheKey);
+            cleanPagePdfCacheRef.current.set(cacheKey, cleanBytes);
+          }
+          if (cancelled) return;
+          const loadingTask = pdfjsLib.getDocument({ data: cleanBytes.slice() });
+          ownedCleanDoc = await loadingTask.promise;
+          if (cancelled) {
+            await ownedCleanDoc.destroy();
+            ownedCleanDoc = null;
+            return;
+          }
+          pdfDoc = ownedCleanDoc;
+          renderPageNum = 1;
+        } else {
+          pdfDoc = await acquirePdfDocument(currentPageEntry!.docId, docMeta.sizeBytes);
+        }
+
         if (cancelled) return;
-        const page = await pdfDoc.getPage(currentPageEntry!.sourcePage);
+        const page = await pdfDoc.getPage(renderPageNum);
         if (cancelled) return;
 
         const effRot = (page.rotate + currentPageEntry!.rotationDelta) % 360;
@@ -849,33 +916,31 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
         }) as unknown as { cancel: () => void; promise: Promise<void> };
         await renderTask.promise;
 
-        // Read glyph-measured line spans from PDF.js for accurate hit-boxes on unrotated pages.
-        try {
-          if (effRot === 0) {
-            const tc = await page.getTextContent();
-            if (!cancelled) {
-              const grouped: Array<{ y: number; minX: number; maxX: number }> = [];
-              for (const rawItem of tc.items) {
-                if (!("str" in rawItem) || !rawItem.str.trim()) continue;
-                const tr = rawItem.transform;
-                const ix = tr[4];
-                const iy = tr[5];
-                const iw = Math.max(rawItem.width || 0, 2);
-                const existing = grouped.find((g) => Math.abs(g.y - iy) <= 5);
-                if (existing) {
-                  existing.minX = Math.min(existing.minX, ix);
-                  existing.maxX = Math.max(existing.maxX, ix + iw);
-                } else {
-                  grouped.push({ y: iy, minX: ix, maxX: ix + iw });
+        // Capture individual PDF.js glyph spans ONLY from the unmodified page so hit-boxes
+        // stay anchored strictly to each independent block and never bleed across columns.
+        if (omittedOpIndices.length === 0) {
+          try {
+            if (effRot === 0) {
+              const tc = await page.getTextContent();
+              if (!cancelled) {
+                const items: Array<{ x: number; y: number; width: number; height: number }> = [];
+                for (const rawItem of tc.items) {
+                  if (!("str" in rawItem) || !rawItem.str.trim()) continue;
+                  const tr = rawItem.transform;
+                  const ix = tr[4];
+                  const iy = tr[5];
+                  const ih = Math.max(Math.hypot(tr[2], tr[3]), Math.abs(rawItem.height || 0), 4);
+                  const iw = Math.max(rawItem.width || 0, 1);
+                  items.push({ x: ix, y: iy, width: iw, height: ih });
                 }
+                setPdfjsItems(items);
               }
-              setPdfjsLines(grouped);
+            } else {
+              setPdfjsItems([]);
             }
-          } else {
-            setPdfjsLines([]);
+          } catch {
+            // ignore text content extraction errors
           }
-        } catch {
-          // ignore text content extraction errors
         }
       } catch (err) {
         if (!cancelled) {
@@ -895,8 +960,11 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
       } catch {
         // ignore
       }
+      if (ownedCleanDoc) {
+        void ownedCleanDoc.destroy().catch(() => {});
+      }
     };
-  }, [currentPageEntry, loadedDocs, zoom]);
+  }, [currentPageEntry, loadedDocs, zoom, omittedOpIndices, omittedOpIndicesKey]);
 
   function pdfToCssRect(x: number, y: number, w: number, h: number) {
     return {
@@ -1681,22 +1749,42 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
                     selected.pageId === activePageId &&
                     selected.id === run.id;
                   const isEditingInline = editingNativeTextId === run.id && !isDeleted;
+                  // Tightly refine block bounding box using ONLY individual PDF.js text items
+                  // that fall strictly inside this block's bounds (never bleeding into neighboring columns).
                   let boxX = run.x;
-                  let boxW = run.width;
-                  const matchedLine = pdfjsLines.find(
-                    (l) =>
-                      Math.abs(l.y - (run.y + run.fontSize * 0.22)) <=
-                        Math.max(6, run.fontSize * 0.65) &&
-                      l.maxX >= run.x - 12 &&
-                      l.minX <= run.x + run.width + 24,
-                  );
-                  if (matchedLine) {
-                    const left = Math.min(boxX, matchedLine.minX);
-                    const right = Math.max(boxX + boxW, matchedLine.maxX + 2);
-                    boxX = left;
-                    boxW = right - left;
+                  let boxY = run.y;
+                  let boxRight = run.x + run.width;
+                  let boxTop = run.y + run.height;
+                  const tolX = 4;
+                  const tolY = Math.max(3, run.fontSize * 0.35);
+                  const matched = pdfjsItems.filter((it) => {
+                    const itCx = it.x + it.width / 2;
+                    const itBaseline = it.y;
+                    const inX = it.x >= run.x - tolX && itCx <= run.x + run.width + tolX;
+                    const inY =
+                      itBaseline >= run.y - tolY && itBaseline <= run.y + run.height + tolY;
+                    return inX && inY;
+                  });
+                  if (matched.length > 0 && !edit) {
+                    boxX = Math.min(...matched.map((m) => m.x));
+                    boxRight = Math.max(...matched.map((m) => m.x + m.width));
+                    const minBase = Math.min(...matched.map((m) => m.y));
+                    const maxTop = Math.max(...matched.map((m) => m.y + m.height * 0.92));
+                    boxY = minBase - run.fontSize * 0.22;
+                    boxTop = maxTop;
                   }
-                  const pos = pdfToCssRect(boxX, run.y, boxW, run.height);
+                  const displayText = edit ? edit.newText : run.text;
+                  const isMultiLineBlock =
+                    displayText.includes("\n") || run.height > run.fontSize * 1.7;
+                  const effectiveLineH = run.lineHeight && run.lineHeight > run.fontSize * 0.8
+                    ? run.lineHeight
+                    : run.fontSize * 1.25;
+                  const pos = pdfToCssRect(
+                    boxX,
+                    boxY,
+                    Math.max(8, boxRight - boxX),
+                    Math.max(run.fontSize * 1.15, boxTop - boxY),
+                  );
 
                   return (
                     <div
@@ -1706,20 +1794,14 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
                       } ${edit && !isDeleted ? "modified" : ""} ${isDeleted ? "deleted" : ""}`}
                       style={{
                         ...pos,
-                        ...(isEditingInline
-                          ? {
-                              top: pos.top - 2,
-                              left: pos.left - 2,
-                              width: pos.width + 6,
-                              height: pos.height + 4,
-                            }
-                          : {}),
                         pointerEvents: activeTool === "select" ? "auto" : "none",
                       }}
                       title={
                         isDeleted
                           ? "已標記刪除（儲存時將從 PDF 內容移除）"
-                          : "雙擊編輯文字"
+                          : isMultiLineBlock
+                            ? "雙擊編輯多行文字區塊"
+                            : "雙擊編輯文字"
                       }
                       onClick={(e) => {
                         e.stopPropagation();
@@ -1743,29 +1825,55 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
                       }}
                     >
                       {isEditingInline ? (
-                        <input
-                          type="text"
-                          className="editor-native-inline-input"
-                          autoFocus
-                          value={edit ? edit.newText : run.text}
-                          style={{
-                            color: edit ? edit.color : run.color,
-                            fontSize: `${Math.max(8, (edit ? edit.fontSize : run.fontSize) * scaleY)}px`,
-                            fontFamily: resolveCssFontFamily(edit?.fontPath),
-                          }}
-                          onClick={(e) => e.stopPropagation()}
-                          onPointerDown={(e) => e.stopPropagation()}
-                          onChange={(e) =>
-                            updateNativeText(activePageId, run, { newText: e.target.value })
-                          }
-                          onBlur={() => setEditingNativeTextId(null)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Escape" || e.key === "Enter") {
-                              e.stopPropagation();
-                              setEditingNativeTextId(null);
+                        isMultiLineBlock ? (
+                          <textarea
+                            className="editor-native-inline-textarea"
+                            autoFocus
+                            value={displayText}
+                            style={{
+                              color: edit ? edit.color : run.color,
+                              fontSize: `${Math.max(8, (edit ? edit.fontSize : run.fontSize) * scaleY)}px`,
+                              lineHeight: `${Math.max(10, effectiveLineH * scaleY)}px`,
+                              fontFamily: resolveCssFontFamily(edit?.fontPath),
+                            }}
+                            onClick={(e) => e.stopPropagation()}
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onChange={(e) =>
+                              updateNativeText(activePageId, run, { newText: e.target.value })
                             }
-                          }}
-                        />
+                            onBlur={() => setEditingNativeTextId(null)}
+                            onKeyDown={(e) => {
+                              e.stopPropagation();
+                              if (e.key === "Escape" || (e.key === "Enter" && (e.ctrlKey || e.metaKey))) {
+                                setEditingNativeTextId(null);
+                              }
+                            }}
+                          />
+                        ) : (
+                          <input
+                            type="text"
+                            className="editor-native-inline-input"
+                            autoFocus
+                            value={displayText}
+                            style={{
+                              color: edit ? edit.color : run.color,
+                              fontSize: `${Math.max(8, (edit ? edit.fontSize : run.fontSize) * scaleY)}px`,
+                              fontFamily: resolveCssFontFamily(edit?.fontPath),
+                            }}
+                            onClick={(e) => e.stopPropagation()}
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onChange={(e) =>
+                              updateNativeText(activePageId, run, { newText: e.target.value })
+                            }
+                            onBlur={() => setEditingNativeTextId(null)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Escape" || e.key === "Enter") {
+                                e.stopPropagation();
+                                setEditingNativeTextId(null);
+                              }
+                            }}
+                          />
+                        )
                       ) : (
                         edit &&
                         !isDeleted && (
@@ -1774,6 +1882,8 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
                             style={{
                               color: edit.color,
                               fontSize: `${Math.max(8, edit.fontSize * scaleY)}px`,
+                              lineHeight: `${Math.max(10, effectiveLineH * scaleY)}px`,
+                              whiteSpace: "pre-wrap",
                               fontFamily: resolveCssFontFamily(edit.fontPath),
                             }}
                           >

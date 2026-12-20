@@ -2,8 +2,9 @@ use crate::engines::font_manager::{
     extract_ttf_from_ttc, import_user_font, list_available_fonts, FontInfo,
 };
 use crate::engines::pdf_editor::{
-    inspect_editor_document, inspect_editor_page, save_editor_document, EditorDocumentInfo,
-    EditorPageObjects, EditorSavePayload, EditorSaveResult,
+    build_clean_preview_page_pdf, inspect_editor_document, inspect_editor_page,
+    save_editor_document, EditorDocumentInfo, EditorPageObjects, EditorSavePayload,
+    EditorSaveResult,
 };
 use base64::Engine;
 use image::GenericImageView;
@@ -83,6 +84,15 @@ pub async fn editor_read_font_data(path: String) -> Result<String, String> {
     })
     .await
     .map_err(|e| format!("字型讀取任務失敗：{e}"))?
+}
+
+#[tauri::command]
+pub async fn editor_build_clean_page_pdf(
+    path: String,
+    page_number: u32,
+    omit_op_indices: Vec<usize>,
+) -> Result<Vec<u8>, String> {
+    build_clean_preview_page_pdf(&PathBuf::from(path), page_number, &omit_op_indices).await
 }
 
 #[tauri::command]

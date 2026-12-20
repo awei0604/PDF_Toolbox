@@ -41,6 +41,13 @@ export default function ConvertPage({ isDragging }: ConvertPageProps) {
   const activeRustJobId = useConvertStore((s) => s.activeRustJobId);
   const pdfResult = useConvertStore((s) => s.pdfResult);
 
+  const officeItems = useConvertStore((s) => s.officeItems);
+  const officeEngine = useConvertStore((s) => s.officeEngine);
+  const checkingOfficeEngine = useConvertStore((s) => s.checkingOfficeEngine);
+  const inspectingOffice = useConvertStore((s) => s.inspectingOffice);
+  const activeOfficeBatchId = useConvertStore((s) => s.activeOfficeBatchId);
+  const officeSummary = useConvertStore((s) => s.officeSummary);
+
   const isRunningLocal = useConvertStore((s) => s.isRunningLocal);
   const progress = useConvertStore((s) => s.progress);
   const cancelled = useConvertStore((s) => s.cancelled);
@@ -70,6 +77,12 @@ export default function ConvertPage({ isDragging }: ConvertPageProps) {
   const setPdfMarginPt = useConvertStore((s) => s.setPdfMarginPt);
   const setPdfOutputName = useConvertStore((s) => s.setPdfOutputName);
   const startImagesToPdf = useConvertStore((s) => s.startImagesToPdf);
+
+  const refreshOfficeEngine = useConvertStore((s) => s.refreshOfficeEngine);
+  const addOfficePaths = useConvertStore((s) => s.addOfficePaths);
+  const removeOfficeItem = useConvertStore((s) => s.removeOfficeItem);
+  const clearOfficeItems = useConvertStore((s) => s.clearOfficeItems);
+  const startOfficeToPdfBatch = useConvertStore((s) => s.startOfficeToPdfBatch);
 
   const cancelActiveConversion = useConvertStore((s) => s.cancelActiveConversion);
 
@@ -103,8 +116,15 @@ export default function ConvertPage({ isDragging }: ConvertPageProps) {
     setQualityDraft(String(clamped));
   }
 
-  const isRunning = isRunningLocal || activeRustJobId !== null;
+  const isRunning = isRunningLocal || activeRustJobId !== null || activeOfficeBatchId !== null;
   const effectiveDirText = outputDir ?? defaultOutputDir ?? "與來源檔案相同資料夾";
+  const validOfficeCount = officeItems.filter((i) => i.status !== "invalid").length;
+
+  useEffect(() => {
+    if (tab === "officeToPdf" && !officeEngine && !checkingOfficeEngine) {
+      void refreshOfficeEngine();
+    }
+  }, [tab, officeEngine, checkingOfficeEngine, refreshOfficeEngine]);
 
   const rangeValidation = useMemo(() => {
     if (!pdfSource || pageScope !== "range") return null;
@@ -131,6 +151,35 @@ export default function ConvertPage({ isDragging }: ConvertPageProps) {
     if (!selected) return;
     const paths = Array.isArray(selected) ? selected : [selected];
     await addImagePaths(paths);
+  }
+
+  async function handleSelectOfficeFiles() {
+    const selected = await open({
+      multiple: true,
+      filters: [
+        { name: "Word / PowerPoint 文件", extensions: ["doc", "docx", "ppt", "pptx"] },
+      ],
+    });
+    if (!selected) return;
+    const paths = Array.isArray(selected) ? selected : [selected];
+    await addOfficePaths(paths);
+  }
+
+  function officeErrorCategoryLabel(cat: string | null): string {
+    switch (cat) {
+      case "environment":
+        return "環境問題";
+      case "engine":
+        return "引擎問題";
+      case "document":
+        return "文件問題";
+      case "output":
+        return "輸出問題";
+      case "cancelled":
+        return "已取消";
+      default:
+        return "錯誤";
+    }
   }
 
   async function handleSelectOutputDir() {
@@ -179,7 +228,7 @@ export default function ConvertPage({ isDragging }: ConvertPageProps) {
       <header className="page-header">
         <div>
           <h1 className="page-title">PDF 轉換</h1>
-          <p className="page-desc">PDF 與 PNG、JPG 圖片互轉，或擷取內嵌純文字。</p>
+          <p className="page-desc">PDF 與圖片互轉、擷取文字，或將本機 Word / PowerPoint 轉為 PDF。</p>
         </div>
 
         {isPdfTab && pdfSource && (
@@ -223,6 +272,27 @@ export default function ConvertPage({ isDragging }: ConvertPageProps) {
             </button>
           </div>
         )}
+
+        {tab === "officeToPdf" && officeItems.length > 0 && (
+          <div className="btn-group">
+            <button
+              type="button"
+              className="btn"
+              disabled={isRunning || inspectingOffice}
+              onClick={() => void handleSelectOfficeFiles()}
+            >
+              {inspectingOffice ? "讀取中..." : "加入文件"}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={isRunning}
+              onClick={clearOfficeItems}
+            >
+              清除清單
+            </button>
+          </div>
+        )}
       </header>
 
       <div className="page-body">
@@ -257,10 +327,176 @@ export default function ConvertPage({ isDragging }: ConvertPageProps) {
           >
             PDF → TXT
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "officeToPdf"}
+            className={`tab-btn ${tab === "officeToPdf" ? "active" : ""}`}
+            disabled={isRunning}
+            onClick={() => setTab("officeToPdf")}
+          >
+            Word / PPT → PDF
+          </button>
         </div>
 
+        {/* Office Engine Status Banner */}
+        {tab === "officeToPdf" && (
+          <section className="section">
+            <div className="path-bar">
+              <div className="file-info">
+                <div className="file-name">
+                  本機轉換引擎：LibreOffice{" "}
+                  {officeEngine?.version ? `v${officeEngine.version}` : ""}
+                </div>
+                <div className="file-sub" title={officeEngine?.executablePath ?? undefined}>
+                  {checkingOfficeEngine
+                    ? "正在偵測本機 LibreOffice 執行檔與版本..."
+                    : officeEngine?.available
+                      ? `${officeEngine.executablePath ?? ""} · 授權：${officeEngine.license} · 完全本機離線轉換`
+                      : officeEngine?.note ??
+                        "未偵測到本機 LibreOffice。請安裝 LibreOffice 7.0+ 後再點擊重新檢查。"}
+                </div>
+              </div>
+              <div className="btn-group">
+                <span
+                  className={`badge ${
+                    officeEngine?.available
+                      ? "badge-ok"
+                      : checkingOfficeEngine
+                        ? "badge-neutral"
+                        : "badge-warn"
+                  }`}
+                >
+                  {checkingOfficeEngine
+                    ? "檢查中"
+                    : officeEngine?.available
+                      ? "可用"
+                      : "未安裝"}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={checkingOfficeEngine || isRunning}
+                  onClick={() => void refreshOfficeEngine()}
+                >
+                  重新檢查引擎
+                </button>
+              </div>
+            </div>
+            <div className="notice notice-warn" style={{ marginTop: 8 }}>
+              提醒：轉換完全於本機離線執行，不會上傳文件。若原文件使用系統未安裝之特殊字型、複雜巨集或嵌入式物件，排版結果可能與 Microsoft Office 顯示略有差異。
+            </div>
+          </section>
+        )}
+
         {/* Source File Section */}
-        {isPdfTab ? (
+        {tab === "officeToPdf" ? (
+          officeItems.length === 0 ? (
+            <section className="section">
+              <UploadDropzone
+                title="點擊或拖放 Word / PowerPoint 檔案至此"
+                hint="支援批次選取 .doc、.docx、.ppt、.pptx（不會覆蓋原始檔與同名 PDF）"
+                isDragging={isDragging}
+                loading={inspectingOffice}
+                onSelect={() => void handleSelectOfficeFiles()}
+              />
+            </section>
+          ) : (
+            <section className="section">
+              <div className="section-header">
+                <h2 className="section-title">待轉換文件 · 共 {officeItems.length} 個</h2>
+                {isDragging && <span className="badge badge-active">放開即可加入清單</span>}
+              </div>
+              <div className="file-list">
+                {officeItems.map((item) => (
+                  <div key={item.id} className="file-row">
+                    <div className="file-info">
+                      <div className="file-name" title={item.name}>
+                        {item.docKind && (
+                          <span className="badge badge-neutral" style={{ marginRight: 6 }}>
+                            {item.docKind === "powerpoint" ? "PPT" : "Word"}
+                          </span>
+                        )}
+                        {item.name}
+                      </div>
+                      <div className="file-sub" title={item.outputPath ?? item.path}>
+                        {formatBytes(item.sizeBytes)}
+                        {item.stage ? ` · ${item.stage}` : ""}
+                        {item.status === "success" && item.outputPath
+                          ? ` · 輸出：${item.outputPath}`
+                          : ""}
+                      </div>
+                      {item.error && (
+                        <div className="file-sub" style={{ color: "#b91c1c" }}>
+                          [{officeErrorCategoryLabel(item.errorCategory)}] {item.error}
+                          {item.suggestion ? `（建議：${item.suggestion}）` : ""}
+                        </div>
+                      )}
+                    </div>
+                    <div className="file-metrics">
+                      {item.status === "success" && item.pageCount != null && item.outputBytes != null
+                        ? `${item.pageCount} 頁 · ${formatBytes(item.outputBytes)}`
+                        : ""}
+                    </div>
+                    <span
+                      className={`badge ${
+                        item.status === "success"
+                          ? "badge-ok"
+                          : item.status === "error" || item.status === "invalid"
+                            ? "badge-err"
+                            : item.status === "processing"
+                              ? "badge-active"
+                              : item.status === "cancelled"
+                                ? "badge-warn"
+                                : "badge-neutral"
+                      }`}
+                    >
+                      {item.status === "success"
+                        ? "完成"
+                        : item.status === "error"
+                          ? "失敗"
+                          : item.status === "invalid"
+                            ? "無法處理"
+                            : item.status === "processing"
+                              ? "轉換中"
+                              : item.status === "cancelled"
+                                ? "已取消"
+                                : "就緒"}
+                    </span>
+                    <div className="btn-group">
+                      {item.status === "success" && item.outputPath && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => void handleReveal(item.outputPath!)}
+                        >
+                          開啟資料夾
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={isRunning}
+                        onClick={() => removeOfficeItem(item.id)}
+                      >
+                        移除
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+              {officeSummary && (
+                <div
+                  className={`notice ${officeSummary.failed > 0 ? "notice-warn" : "notice-ok"}`}
+                  style={{ marginTop: 8 }}
+                >
+                  批次完成：成功 {officeSummary.succeeded} 個、失敗 {officeSummary.failed} 個
+                  {officeSummary.skipped > 0 ? `、取消／略過 ${officeSummary.skipped} 個` : ""}。
+                </div>
+              )}
+            </section>
+          )
+        ) : isPdfTab ? (
           !pdfSource ? (
             <section className="section">
               <UploadDropzone
@@ -726,7 +962,11 @@ export default function ConvertPage({ isDragging }: ConvertPageProps) {
                       ? `預計匯出 ${rangeValidation.pages.length} 張 ${imageFormat.toUpperCase()} 圖片`
                       : "請確認頁碼範圍"
                   : "請選擇 PDF 檔案"
-                : tab === "imagesToPdf"
+                : tab === "officeToPdf"
+                  ? validOfficeCount > 0
+                    ? `預計轉換 ${validOfficeCount} 份 Office 文件為 PDF`
+                    : "請選擇 Word (.doc/.docx) 或 PowerPoint (.ppt/.pptx) 檔案"
+                  : tab === "imagesToPdf"
                   ? imageItems.length > 0
                     ? `預計將 ${imageItems.length} 張圖片合併為 1 份 PDF`
                     : "請選擇 PNG 或 JPG 圖片"
@@ -764,6 +1004,15 @@ export default function ConvertPage({ isDragging }: ConvertPageProps) {
                 onClick={() => void startImagesToPdf()}
               >
                 轉為 PDF
+              </button>
+            ) : tab === "officeToPdf" ? (
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={validOfficeCount === 0 || !officeEngine?.available}
+                onClick={() => void startOfficeToPdfBatch()}
+              >
+                開始轉換 PDF
               </button>
             ) : (
               <button

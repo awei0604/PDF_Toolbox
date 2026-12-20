@@ -108,6 +108,12 @@ pub enum QpdfInput {
         input_path: PathBuf,
         output_path: PathBuf,
     },
+    /// Extracts a single page with object streams disabled for clean fast editor previews.
+    ExtractSinglePageUncompressed {
+        input_path: PathBuf,
+        page_number: u32,
+        output_path: PathBuf,
+    },
     /// Merge multiple PDFs in exact order into `output_path`.
     MergeFiles {
         input_paths: Vec<PathBuf>,
@@ -631,6 +637,22 @@ impl PdfEngineAdapter for QpdfAdapter {
                 let args = vec![
                     OsString::from("--object-streams=disable"),
                     input_path.into_os_string(),
+                    output_path.into_os_string(),
+                ];
+                self.run_args(&args, cancel).await
+            }
+            QpdfInput::ExtractSinglePageUncompressed {
+                input_path,
+                page_number,
+                output_path,
+            } => {
+                let args = vec![
+                    OsString::from("--empty"),
+                    OsString::from("--pages"),
+                    input_path.into_os_string(),
+                    OsString::from(page_number.to_string()),
+                    OsString::from("--"),
+                    OsString::from("--object-streams=disable"),
                     output_path.into_os_string(),
                 ];
                 self.run_args(&args, cancel).await

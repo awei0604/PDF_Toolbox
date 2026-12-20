@@ -32,7 +32,9 @@ export default function SettingsPage() {
     useMergeStore((s) => s.activeMergeJobId !== null) ||
     useSplitStore((s) => s.activeSplitJobId !== null) ||
     useEditorStore((s) => s.saving || s.loadingDoc) ||
-    useConvertStore((s) => s.isRunningLocal || s.activeRustJobId !== null) ||
+    useConvertStore(
+      (s) => s.isRunningLocal || s.activeRustJobId !== null || s.activeOfficeBatchId !== null,
+    ) ||
     useSecurityStore((s) => s.activeJobId !== null || s.saving);
 
   async function loadTempStats() {

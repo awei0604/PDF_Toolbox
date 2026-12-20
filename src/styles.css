@@ -1930,7 +1930,7 @@ body {
 }
 
 .editor-hit-text.modified {
-  background: rgba(255, 255, 255, 0.92);
+  background: transparent;
   border-color: #16a34a;
 }
 
@@ -2373,21 +2373,39 @@ body {
   border-radius: 0 !important;
   padding: 0;
   margin: 0;
-  background: #ffffff;
+  background: transparent;
   font-family: inherit;
   line-height: 1.15;
   box-sizing: border-box;
   appearance: none;
 }
 
+.editor-native-inline-textarea,
+.editor-native-inline-textarea:focus,
+.editor-native-inline-textarea:focus-visible {
+  width: 100%;
+  height: 100%;
+  border: none !important;
+  outline: none !important;
+  box-shadow: none !important;
+  border-radius: 0 !important;
+  resize: none;
+  overflow: hidden;
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  font-family: inherit;
+  box-sizing: border-box;
+}
+
 .editor-hit-text.editing {
-  background: #ffffff !important;
+  background: transparent !important;
   z-index: 30;
-  padding: 1px 2px;
+  padding: 0;
 }
 
 .editor-hit-text.modified {
-  background: #ffffff;
+  background: transparent;
 }
 
 /* Compact scrub numeric inputs (design-tool style: drag left/right, double-click edit, no spinners) */

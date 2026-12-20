@@ -193,7 +193,7 @@ export interface PageComposeResultSummary {
 }
 
 /* Format Conversion (Phase 4) */
-export type ConvertTabKey = "pdfToImages" | "imagesToPdf" | "pdfToTxt";
+export type ConvertTabKey = "pdfToImages" | "imagesToPdf" | "pdfToTxt" | "officeToPdf";
 export type ImageOutputFormat = "png" | "jpg";
 export type ImagePdfPageLayout = "a4Auto" | "a4Portrait" | "a4Landscape" | "fitImage";
 
@@ -367,4 +367,59 @@ export interface MetadataEditPayload {
   lang: string;
   direction: string;
   custom: CustomProperty[];
+}
+
+/* Office (Word / PowerPoint) -> PDF */
+export type OfficeErrorCategory =
+  | "environment"
+  | "engine"
+  | "document"
+  | "output"
+  | "cancelled";
+
+export interface OfficeFileMeta {
+  path: string;
+  name: string;
+  sizeBytes: number;
+  docKind: "word" | "powerpoint" | null;
+  error: string | null;
+  errorCategory: OfficeErrorCategory | null;
+  suggestion: string | null;
+}
+
+export interface OfficeConvertItem {
+  id: string;
+  path: string;
+  name: string;
+  sizeBytes: number;
+  docKind: "word" | "powerpoint" | null;
+  status: FileJobStatus;
+  stage: string | null;
+  outputPath: string | null;
+  outputBytes: number | null;
+  pageCount: number | null;
+  errorCategory: OfficeErrorCategory | null;
+  error: string | null;
+  suggestion: string | null;
+}
+
+export interface OfficeConvertProgressEvent {
+  batchId: string;
+  itemId: string;
+  status: "processing" | "success" | "error" | "cancelled";
+  stage: string | null;
+  outputPath: string | null;
+  outputBytes: number | null;
+  pageCount: number | null;
+  errorCategory: OfficeErrorCategory | null;
+  error: string | null;
+  suggestion: string | null;
+}
+
+export interface OfficeConvertBatchFinishedEvent {
+  batchId: string;
+  cancelled: boolean;
+  succeeded: number;
+  failed: number;
+  skipped: number;
 }

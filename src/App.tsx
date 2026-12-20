@@ -25,6 +25,8 @@ import type {
   ImagesToPdfFinishedEvent,
   ImagesToPdfProgressEvent,
   MergeFinishedEvent,
+  OfficeConvertBatchFinishedEvent,
+  OfficeConvertProgressEvent,
   SecurityFinishedEvent,
   SplitFinishedEvent,
   SplitProgressEvent,
@@ -40,7 +42,7 @@ export default function App() {
   const activeMergeJobId = useMergeStore((s) => s.activeMergeJobId);
   const activeSplitJobId = useSplitStore((s) => s.activeSplitJobId);
   const convertBusy = useConvertStore(
-    (s) => s.isRunningLocal || s.activeRustJobId !== null,
+    (s) => s.isRunningLocal || s.activeRustJobId !== null || s.activeOfficeBatchId !== null,
   );
 
   const securityBusy = useSecurityStore((s) => s.activeJobId !== null || s.saving);
@@ -146,6 +148,20 @@ export default function App() {
       if (disposed) return;
 
       trackUnlisten(
+        await listen<OfficeConvertProgressEvent>("office-convert-progress", (event) =>
+          useConvertStore.getState().handleOfficeProgress(event.payload),
+        ),
+      );
+      if (disposed) return;
+
+      trackUnlisten(
+        await listen<OfficeConvertBatchFinishedEvent>("office-convert-batch-finished", (event) =>
+          useConvertStore.getState().handleOfficeBatchFinished(event.payload),
+        ),
+      );
+      if (disposed) return;
+
+      trackUnlisten(
         await listen<SecurityFinishedEvent>("security-finished", (event) =>
           useSecurityStore.getState().handleFinished(event.payload),
         ),
@@ -196,9 +212,15 @@ export default function App() {
               }
             } else if (currentPage === "convert") {
               const cvState = useConvertStore.getState();
-              if (!cvState.isRunningLocal && !cvState.activeRustJobId) {
+              if (!cvState.isRunningLocal && !cvState.activeRustJobId && !cvState.activeOfficeBatchId) {
+                const hasOffice = droppedPaths.some((p) => /\.(docx?|pptx?)$/i.test(p));
                 const hasImages = droppedPaths.some((p) => /\.(png|jpe?g)$/i.test(p));
-                if (
+                if (cvState.tab === "officeToPdf" || (hasOffice && !droppedPaths[0].toLowerCase().endsWith(".pdf"))) {
+                  if (cvState.tab !== "officeToPdf") {
+                    cvState.setTab("officeToPdf");
+                  }
+                  void cvState.addOfficePaths(droppedPaths);
+                } else if (
                   cvState.tab === "imagesToPdf" ||
                   (hasImages && !droppedPaths[0].toLowerCase().endsWith(".pdf"))
                 ) {
@@ -211,9 +233,18 @@ export default function App() {
                 }
               }
             } else {
-              // Home or Compress: if images are dropped on Home, route straight to PNG/JPG -> PDF!
+              // Home or Compress: route images or Office docs directly to the matching converter tab.
               const allImages = droppedPaths.every((p) => /\.(png|jpe?g)$/i.test(p));
-              if (currentPage === "home" && allImages) {
+              const allOffice = droppedPaths.every((p) => /\.(docx?|pptx?)$/i.test(p));
+              if (currentPage === "home" && allOffice) {
+                const cvState = useConvertStore.getState();
+                if (!cvState.isRunningLocal && !cvState.activeRustJobId && !cvState.activeOfficeBatchId) {
+                  cvState.setTab("officeToPdf");
+                  void cvState.addOfficePaths(droppedPaths).then(() => {
+                    setPage("convert");
+                  });
+                }
+              } else if (currentPage === "home" && allImages) {
                 const cvState = useConvertStore.getState();
                 if (!cvState.isRunningLocal && !cvState.activeRustJobId) {
                   cvState.setTab("imagesToPdf");

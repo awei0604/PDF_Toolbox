@@ -1,6 +1,6 @@
 use crate::engines::{
-    ghostscript::GhostscriptAdapter, pdf_image::NativePdfImageAdapter, qpdf::QpdfAdapter,
-    EngineStatus, PdfEngineAdapter,
+    ghostscript::GhostscriptAdapter, libreoffice::LibreOfficeAdapter,
+    pdf_image::NativePdfImageAdapter, qpdf::QpdfAdapter, EngineStatus, PdfEngineAdapter,
 };
 use crate::fs_safe::{clear_temp_dir, inspect_temp_dir, TempDirStats};
 use crate::tasks::TaskRegistry;
@@ -23,15 +23,16 @@ pub async fn inspect_system_health(app: tauri::AppHandle) -> Result<SystemHealth
     let qpdf = QpdfAdapter::new(resource_dir.clone());
     let native_img = NativePdfImageAdapter::new(resource_dir);
     let gs = GhostscriptAdapter::new();
+    let lo = LibreOfficeAdapter::new();
 
-    let (qpdf_status, native_img_status, gs_status) =
-        tokio::join!(qpdf.inspect(), native_img.inspect(), gs.inspect());
+    let (qpdf_status, native_img_status, gs_status, lo_status) =
+        tokio::join!(qpdf.inspect(), native_img.inspect(), gs.inspect(), lo.inspect());
 
     Ok(SystemHealthResponse {
         app_version: app.package_info().version.to_string(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
-        engines: vec![qpdf_status, native_img_status, gs_status],
+        engines: vec![qpdf_status, native_img_status, gs_status, lo_status],
     })
 }
 

@@ -5,11 +5,16 @@ import type { TextItem } from "pdfjs-dist/types/src/display/api";
 import type {
   ConvertImageItem,
   ConvertTabKey,
+  EngineStatus,
   ImageFileMeta,
   ImageOutputFormat,
   ImagePdfPageLayout,
   ImagesToPdfFinishedEvent,
   ImagesToPdfProgressEvent,
+  OfficeConvertBatchFinishedEvent,
+  OfficeConvertItem,
+  OfficeConvertProgressEvent,
+  OfficeFileMeta,
   PreviewDocMeta,
   SavedConvertFile,
 } from "../types";
@@ -93,6 +98,14 @@ interface ConvertState {
   activeRustJobId: string | null;
   pdfResult: { outputPath: string; pageCount: number; sizeBytes: number } | null;
 
+  // Office (Word / PowerPoint) -> PDF
+  officeItems: OfficeConvertItem[];
+  officeEngine: EngineStatus | null;
+  checkingOfficeEngine: boolean;
+  inspectingOffice: boolean;
+  activeOfficeBatchId: string | null;
+  officeSummary: { succeeded: number; failed: number; skipped: number; cancelled: boolean } | null;
+
   // Execution progress & error
   isRunningLocal: boolean;
   progress: { completed: number; total: number; label: string } | null;
@@ -127,6 +140,14 @@ interface ConvertState {
   handleImagesProgress: (event: ImagesToPdfProgressEvent) => void;
   handleImagesFinished: (event: ImagesToPdfFinishedEvent) => void;
 
+  refreshOfficeEngine: () => Promise<void>;
+  addOfficePaths: (paths: string[]) => Promise<void>;
+  removeOfficeItem: (id: string) => void;
+  clearOfficeItems: () => void;
+  startOfficeToPdfBatch: () => Promise<void>;
+  handleOfficeProgress: (event: OfficeConvertProgressEvent) => void;
+  handleOfficeBatchFinished: (event: OfficeConvertBatchFinishedEvent) => void;
+
   cancelActiveConversion: () => Promise<void>;
 }
 
@@ -155,6 +176,13 @@ export const useConvertStore = create<ConvertState>((set, get) => ({
   pdfOutputName: "",
   activeRustJobId: null,
   pdfResult: null,
+
+  officeItems: [],
+  officeEngine: null,
+  checkingOfficeEngine: false,
+  inspectingOffice: false,
+  activeOfficeBatchId: null,
+  officeSummary: null,
 
   isRunningLocal: false,
   progress: null,
@@ -652,6 +680,182 @@ export const useConvertStore = create<ConvertState>((set, get) => ({
     });
   },
 
+  refreshOfficeEngine: async () => {
+    set({ checkingOfficeEngine: true });
+    try {
+      const status = await invoke<EngineStatus>("inspect_office_engine");
+      set({ officeEngine: status, checkingOfficeEngine: false });
+    } catch (err) {
+      set({
+        officeEngine: {
+          id: "libreoffice",
+          name: "LibreOffice",
+          available: false,
+          version: null,
+          executablePath: null,
+          license: "MPL-2.0",
+          bundled: false,
+          note: String(err),
+        },
+        checkingOfficeEngine: false,
+      });
+    }
+  },
+
+  addOfficePaths: async (paths: string[]) => {
+    if (paths.length === 0) return;
+    set({ inspectingOffice: true, error: null, officeSummary: null, cancelled: false });
+    try {
+      const metas = await invoke<OfficeFileMeta[]>("inspect_office_files", { paths });
+      const existing = new Set(get().officeItems.map((i) => i.path.toLowerCase()));
+      const additions: OfficeConvertItem[] = metas
+        .filter((m) => !existing.has(m.path.toLowerCase()))
+        .map((m) => ({
+          id: crypto.randomUUID(),
+          path: m.path,
+          name: m.name,
+          sizeBytes: m.sizeBytes,
+          docKind: m.docKind,
+          status: m.error ? "invalid" : "ready",
+          stage: null,
+          outputPath: null,
+          outputBytes: null,
+          pageCount: null,
+          errorCategory: m.errorCategory,
+          error: m.error,
+          suggestion: m.suggestion,
+        }));
+      set((s) => ({
+        officeItems: [...s.officeItems, ...additions],
+        inspectingOffice: false,
+      }));
+    } catch (err) {
+      set({
+        inspectingOffice: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  removeOfficeItem: (id: string) =>
+    set((s) => ({
+      officeItems: s.officeItems.filter((item) => item.id !== id),
+      officeSummary: null,
+    })),
+
+  clearOfficeItems: () => set({ officeItems: [], officeSummary: null, error: null, cancelled: false }),
+
+  startOfficeToPdfBatch: async () => {
+    const state = get();
+    if (state.activeOfficeBatchId || state.isRunningLocal || state.activeRustJobId) return;
+    const runnable = state.officeItems.filter((i) => i.status !== "invalid");
+    if (runnable.length === 0) {
+      set({ error: "清單中沒有可轉換的有效 Word / PowerPoint 檔案。" });
+      return;
+    }
+
+    const batchId = crypto.randomUUID();
+    const effectiveDir = state.outputDir ?? useAppStore.getState().defaultOutputDir;
+
+    set((s) => ({
+      activeOfficeBatchId: batchId,
+      officeSummary: null,
+      cancelled: false,
+      error: null,
+      progress: { completed: 0, total: runnable.length, label: "Office 轉 PDF" },
+      officeItems: s.officeItems.map((it) =>
+        it.status === "invalid"
+          ? it
+          : {
+              ...it,
+              status: "ready",
+              stage: "等待轉換",
+              outputPath: null,
+              outputBytes: null,
+              pageCount: null,
+              errorCategory: null,
+              error: null,
+              suggestion: null,
+            },
+      ),
+    }));
+
+    try {
+      await invoke<string>("start_office_to_pdf_batch", {
+        request: {
+          batchId,
+          files: runnable.map((it) => ({ id: it.id, path: it.path })),
+          outputDir: effectiveDir,
+        },
+      });
+    } catch (err) {
+      set({
+        activeOfficeBatchId: null,
+        progress: null,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  handleOfficeProgress: (event: OfficeConvertProgressEvent) => {
+    if (event.batchId !== get().activeOfficeBatchId) return;
+    set((s) => {
+      const nextItems = s.officeItems.map((it) =>
+        it.id === event.itemId
+          ? {
+              ...it,
+              status: event.status,
+              stage: event.stage,
+              outputPath: event.outputPath ?? it.outputPath,
+              outputBytes: event.outputBytes ?? it.outputBytes,
+              pageCount: event.pageCount ?? it.pageCount,
+              errorCategory: event.errorCategory,
+              error: event.error,
+              suggestion: event.suggestion,
+            }
+          : it,
+      );
+      const doneCount = nextItems.filter(
+        (i) => i.status === "success" || i.status === "error" || i.status === "cancelled",
+      ).length;
+      const total = nextItems.filter((i) => i.status !== "invalid").length;
+      return {
+        officeItems: nextItems,
+        progress: { completed: doneCount, total, label: "Office 轉 PDF" },
+      };
+    });
+
+    if (event.status === "success" && event.outputPath) {
+      const item = get().officeItems.find((i) => i.id === event.itemId);
+      const fileName = event.outputPath.split(/[\\/]/).pop() ?? "converted.pdf";
+      useAppStore.getState().recordRecentTask({
+        id: `${event.batchId}-${event.itemId}`,
+        timestamp: new Date().toISOString(),
+        tool: "convert",
+        fileName,
+        originalBytes: item?.sizeBytes,
+        outputBytes: event.outputBytes ?? undefined,
+        detail: `${item?.docKind === "powerpoint" ? "PPT" : "Word"} 轉 PDF · 共 ${event.pageCount ?? 0} 頁`,
+        outputPath: event.outputPath,
+      });
+    }
+  },
+
+  handleOfficeBatchFinished: (event: OfficeConvertBatchFinishedEvent) => {
+    if (event.batchId !== get().activeOfficeBatchId) return;
+    set({
+      activeOfficeBatchId: null,
+      progress: null,
+      cancelled: event.cancelled,
+      officeSummary: {
+        succeeded: event.succeeded,
+        failed: event.failed,
+        skipped: event.skipped,
+        cancelled: event.cancelled,
+      },
+    });
+  },
+
   cancelActiveConversion: async () => {
     const state = get();
     if (state.isRunningLocal) {
@@ -661,6 +865,13 @@ export const useConvertStore = create<ConvertState>((set, get) => ({
     if (state.activeRustJobId) {
       try {
         await invoke<boolean>("cancel_task", { taskId: state.activeRustJobId });
+      } catch {
+        // Ignore cancel RPC errors.
+      }
+    }
+    if (state.activeOfficeBatchId) {
+      try {
+        await invoke<boolean>("cancel_task", { taskId: state.activeOfficeBatchId });
       } catch {
         // Ignore cancel RPC errors.
       }

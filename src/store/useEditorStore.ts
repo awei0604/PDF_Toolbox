@@ -52,6 +52,7 @@ export interface EditorTextRun {
   fontName: string;
   fontSize: number;
   matrixScale: number;
+  lineHeight?: number;
   color: string;
   isSubsetFont: boolean;
   isEmbedded: boolean;
@@ -93,6 +94,7 @@ export interface NativeTextEdit {
   fontPath: string | null;
   fontSize: number;
   matrixScale: number;
+  lineHeight?: number;
   color: string;
   deleted: boolean;
 }
@@ -892,6 +894,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
           fontPath: null,
           fontSize: run.fontSize,
           matrixScale: run.matrixScale ?? 1.0,
+          lineHeight: run.lineHeight ?? run.fontSize * 1.25,
           color: run.color,
           deleted: false,
         };
@@ -917,6 +920,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
           fontPath: null,
           fontSize: run.fontSize,
           matrixScale: run.matrixScale ?? 1.0,
+          lineHeight: run.lineHeight ?? run.fontSize * 1.25,
           color: run.color,
           deleted: true,
         };
@@ -1335,6 +1339,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
             fontPath: te.fontPath,
             fontSize: te.fontSize,
             matrixScale: te.matrixScale,
+            lineHeight: te.lineHeight ?? te.fontSize * 1.25,
             color: te.color,
             deleted: te.deleted,
           }));
