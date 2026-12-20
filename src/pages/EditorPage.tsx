@@ -394,12 +394,16 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activePageId, currentPageDocId, currentPageSourcePath, currentPageSourcePage, currentPageObj, selected, edits.imageEdits]);
 
-  // Clear inline editing modes whenever switching pages
+  // Clear inline editing & pointer gesture modes whenever switching pages
   useEffect(() => {
     setEditingNativeTextId(null);
     setEditingTextId(null);
     setEditingAnnotId(null);
     setCroppingImageId(null);
+    setDragState(null);
+    setTransformState(null);
+    setDrawShapeState(null);
+    setCropDragState(null);
   }, [activePageId]);
 
   // Wrapper so toolbar & keyboard delete always clear inline editing/cropping state immediately.

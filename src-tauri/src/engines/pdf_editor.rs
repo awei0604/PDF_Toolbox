@@ -696,8 +696,7 @@ pub async fn build_clean_preview_page_pdf(
             let encoded = Content { operations: filtered }
                 .encode()
                 .map_err(|e| format!("無法重新編碼預覽頁面內容：{e}"))?;
-            doc.change_page_content(page_id, encoded)
-                .map_err(|e| format!("無法更新預覽頁面內容：{e}"))?;
+            replace_page_content_isolated(&mut doc, page_id, &encoded)?;
         }
 
         let mut out = Vec::new();
@@ -2085,8 +2084,7 @@ fn apply_edits_to_lopdf(
                 let encoded = Content { operations: base_ops }
                     .encode()
                     .map_err(|e| format!("無法編碼第 {page_num} 頁內容串流：{e}"))?;
-                doc.change_page_content(page_id, encoded)
-                    .map_err(|e| format!("無法更新第 {page_num} 頁內容：{e}"))?;
+                replace_page_content_isolated(&mut doc, page_id, &encoded)?;
             } else if !overlay_ops.is_empty() {
                 // Preserve original /Contents stream bytes untouched by wrapping in [q, <orig>, Q + overlay].
                 let overlay_bytes = Content {
@@ -2308,18 +2306,28 @@ fn append_pdf_annotation(
     };
 
     let annot_id = doc.add_object(Object::Dictionary(annot_dict));
+    let mut annots: Vec<Object> = doc
+        .get_object(page_id)
+        .and_then(Object::as_dict)
+        .ok()
+        .and_then(|d| d.get(b"Annots").ok())
+        .and_then(|obj| match obj {
+            Object::Array(arr) => Some(arr.clone()),
+            Object::Reference(rid) => doc
+                .get_object(*rid)
+                .and_then(Object::as_array)
+                .ok()
+                .cloned(),
+            _ => None,
+        })
+        .unwrap_or_default();
+    annots.push(Object::Reference(annot_id));
+
     let page_dict = doc
         .get_object_mut(page_id)
         .and_then(Object::as_dict_mut)
         .map_err(|e| format!("無法取得頁面字典以加入註解：{e}"))?;
-
-    if let Ok(existing) = page_dict.get_mut(b"Annots") {
-        if let Ok(arr) = existing.as_array_mut() {
-            arr.push(Object::Reference(annot_id));
-            return Ok(());
-        }
-    }
-    page_dict.set("Annots", Object::Array(vec![Object::Reference(annot_id)]));
+    page_dict.set("Annots", Object::Array(annots));
     Ok(())
 }
 
@@ -2795,6 +2803,36 @@ fn ensure_page_resource_entry(
     page_dict.set("Resources", Object::Dictionary(res_dict));
 
     Ok(final_name)
+}
+
+/// Replaces a page's `/Contents` with a brand-new independent FlateDecode stream object
+/// instead of mutating any existing `/Contents` stream in place.
+///
+/// Duplicated pages produced by `qpdf --pages ... 1,1` share the same `/Contents` stream
+/// ObjectId; calling `lopdf::Document::change_page_content` mutates that shared stream
+/// in place, causing edits on one page to leak into its duplicated siblings.
+fn replace_page_content_isolated(
+    doc: &mut Document,
+    page_id: ObjectId,
+    content_bytes: &[u8],
+) -> Result<(), String> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(content_bytes)
+        .map_err(|e| format!("頁面內容串流壓縮失敗：{e}"))?;
+    let compressed = encoder
+        .finish()
+        .map_err(|e| format!("頁面內容串流壓縮失敗：{e}"))?;
+    let new_stream_id = doc.add_object(Object::Stream(Stream::new(
+        dictionary! { "Filter" => "FlateDecode" },
+        compressed,
+    )));
+    let page_dict = doc
+        .get_object_mut(page_id)
+        .and_then(Object::as_dict_mut)
+        .map_err(|e| format!("無法更新頁面內容參照：{e}"))?;
+    page_dict.set("Contents", Object::Reference(new_stream_id));
+    Ok(())
 }
 
 /// Appends overlay drawing operations to a page WITHOUT decoding or modifying its original
@@ -4683,6 +4721,292 @@ mod tests {
         // Untouched right column & short block must remain intact
         assert!(re.text_runs.iter().any(|r| r.text == "RightCol"));
         assert!(re.text_runs.iter().any(|r| r.text == "Short"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn duplicate_page_edits_stay_fully_isolated() {
+        let dir = std::env::temp_dir().join(format!("pdftoolbox_dup_iso_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Build a real 2-page PDF with distinct native text on page 1 and page 2
+        let src = dir.join("two_page_source.pdf");
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+
+        let make_page = |doc: &mut Document, text: &str| -> ObjectId {
+            let ops = vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), Object::Real(14.0)]),
+                Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 72.into(), 720.into()]),
+                Operation::new("Tj", vec![Object::string_literal(text)]),
+                Operation::new("ET", vec![]),
+            ];
+            let content_id = doc.add_object(Stream::new(
+                dictionary! {},
+                Content { operations: ops }.encode().unwrap(),
+            ));
+            doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => resources_id,
+                "Contents" => content_id,
+            })
+        };
+
+        let p1_id = make_page(&mut doc, "OriginalPage1Native");
+        let p2_id = make_page(&mut doc, "OriginalPage2Native");
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![p1_id.into(), p2_id.into()],
+                "Count" => 2,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog_id);
+        doc.save(&src).unwrap();
+
+        // Create a real PNG image to insert on the duplicated page
+        let img_path = dir.join("dup_stamp.png");
+        let mut img_buf = image::RgbaImage::new(32, 32);
+        for px in img_buf.pixels_mut() {
+            *px = image::Rgba([220, 40, 40, 255]);
+        }
+        img_buf.save(&img_path).unwrap();
+
+        let p1_objs = inspect_editor_page(&src, 1).await.unwrap();
+        let p1_run = p1_objs
+            .text_runs
+            .iter()
+            .find(|r| r.text.contains("OriginalPage1Native"))
+            .expect("page 1 native text run missing");
+
+        // Scenario A: Duplicate page 1 -> [page1(orig), page1(dup), page2]
+        // - Original page 1 (out page 1): add text + modify native text + add annotation
+        // - Duplicated page (out page 2): add image only (must retain untouched OriginalPage1Native)
+        let out_a = dir.join("scenario_a.pdf");
+        let res_a = save_editor_document(EditorSavePayload {
+            source_path: src.to_string_lossy().to_string(),
+            output_path: out_a.to_string_lossy().to_string(),
+            page_plan: Some(vec![
+                EditorPageSpec {
+                    source_path: src.to_string_lossy().to_string(),
+                    source_page: 1,
+                    rotation_delta: 0,
+                },
+                EditorPageSpec {
+                    source_path: src.to_string_lossy().to_string(),
+                    source_page: 1,
+                    rotation_delta: 0,
+                },
+                EditorPageSpec {
+                    source_path: src.to_string_lossy().to_string(),
+                    source_page: 2,
+                    rotation_delta: 0,
+                },
+            ]),
+            text_edits: vec![NativeTextEdit {
+                page_number: 1,
+                op_index: p1_run.op_index,
+                op_indices: p1_run.op_indices.clone(),
+                x: p1_run.x,
+                y: p1_run.y,
+                new_text: "ModifiedOriginalP1".to_string(),
+                font_path: None,
+                font_size: p1_run.font_size,
+                matrix_scale: p1_run.matrix_scale,
+                line_height: p1_run.font_size * 1.25,
+                color: "#111111".to_string(),
+                deleted: false,
+            }],
+            image_edits: vec![],
+            added_texts: vec![AddedTextBox {
+                id: "txt-p1".to_string(),
+                page_number: 1,
+                x: 80.0,
+                y: 500.0,
+                width: 220.0,
+                height: 36.0,
+                text: "OnlyOnOriginalPage1".to_string(),
+                font_path: None,
+                font_size: 14.0,
+                color: "#0000FF".to_string(),
+                align: "left".to_string(),
+                rotation: 0.0,
+            }],
+            added_images: vec![AddedImageObject {
+                id: "img-p2".to_string(),
+                page_number: 2,
+                source_path: img_path.to_string_lossy().to_string(),
+                x: 120.0,
+                y: 300.0,
+                width: 80.0,
+                height: 80.0,
+                rotation: 0.0,
+                crop_top: 0.0,
+                crop_right: 0.0,
+                crop_bottom: 0.0,
+                crop_left: 0.0,
+            }],
+            added_shapes: vec![],
+            added_annotations: vec![AddedAnnotationObject {
+                id: "ann-p1".to_string(),
+                page_number: 1,
+                kind: "note".to_string(),
+                x: 100.0,
+                y: 400.0,
+                width: 120.0,
+                height: 36.0,
+                contents: "OnlyOnPage1Annot".to_string(),
+                color: "#F59E0B".to_string(),
+                author: "Tester".to_string(),
+            }],
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(res_a.page_count, 3);
+
+        let out_a_p1 = inspect_editor_page(&out_a, 1).await.unwrap();
+        let out_a_p2 = inspect_editor_page(&out_a, 2).await.unwrap();
+        let out_a_p3 = inspect_editor_page(&out_a, 3).await.unwrap();
+
+        let p1_texts: String = out_a_p1.text_runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>().join(" | ");
+        let p2_texts: String = out_a_p2.text_runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>().join(" | ");
+        let p3_texts: String = out_a_p3.text_runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>().join(" | ");
+
+        // Page 1: modified native text + added text, NO image
+        assert!(p1_texts.contains("ModifiedOriginalP1"), "p1 missing modified native text: {p1_texts}");
+        assert!(p1_texts.contains("OnlyOnOriginalPage1"), "p1 missing added text: {p1_texts}");
+        assert!(!p1_texts.contains("OriginalPage1Native"), "p1 still contains old native text: {p1_texts}");
+        assert!(out_a_p1.images.is_empty(), "p1 must not contain p2's added image");
+
+        // Page 2 (duplicate): untouched native text + added image, NO p1 edits
+        assert!(p2_texts.contains("OriginalPage1Native"), "p2 lost untouched native text: {p2_texts}");
+        assert!(!p2_texts.contains("ModifiedOriginalP1"), "p1 native edit leaked into p2: {p2_texts}");
+        assert!(!p2_texts.contains("OnlyOnOriginalPage1"), "p1 added text leaked into p2: {p2_texts}");
+        assert_eq!(out_a_p2.images.len(), 1, "p2 must contain its added image");
+
+        // Page 3: untouched original page 2
+        assert!(p3_texts.contains("OriginalPage2Native"), "p3 lost its native text: {p3_texts}");
+        assert!(out_a_p3.images.is_empty(), "p3 must not contain images");
+
+        // Verify /Annots exists on page 1 ONLY, not on duplicated page 2
+        let loaded_a = Document::load(&out_a).unwrap();
+        let loaded_pages_a = loaded_a.get_pages();
+        let p1_has_annots = loaded_a
+            .get_object(*loaded_pages_a.get(&1).unwrap())
+            .and_then(Object::as_dict)
+            .is_ok_and(|d| d.has(b"Annots"));
+        let p2_has_annots = loaded_a
+            .get_object(*loaded_pages_a.get(&2).unwrap())
+            .and_then(Object::as_dict)
+            .is_ok_and(|d| d.has(b"Annots"));
+        assert!(p1_has_annots, "p1 should have /Annots");
+        assert!(!p2_has_annots, "p2 must not inherit p1's /Annots");
+
+        // Scenario B: Duplicate page 1, reorder (dup before orig), delete original page 2
+        // -> final plan: [dup(source=1), orig(source=1)]
+        // - out page 1 (dup): add text only
+        // - out page 2 (orig): modify native text + add different text
+        let out_b = dir.join("scenario_b.pdf");
+        let res_b = save_editor_document(EditorSavePayload {
+            source_path: src.to_string_lossy().to_string(),
+            output_path: out_b.to_string_lossy().to_string(),
+            page_plan: Some(vec![
+                EditorPageSpec {
+                    source_path: src.to_string_lossy().to_string(),
+                    source_page: 1,
+                    rotation_delta: 0,
+                },
+                EditorPageSpec {
+                    source_path: src.to_string_lossy().to_string(),
+                    source_page: 1,
+                    rotation_delta: 0,
+                },
+            ]),
+            text_edits: vec![NativeTextEdit {
+                page_number: 2,
+                op_index: p1_run.op_index,
+                op_indices: p1_run.op_indices.clone(),
+                x: p1_run.x,
+                y: p1_run.y,
+                new_text: "OrigAfterReorder".to_string(),
+                font_path: None,
+                font_size: p1_run.font_size,
+                matrix_scale: p1_run.matrix_scale,
+                line_height: p1_run.font_size * 1.25,
+                color: "#111111".to_string(),
+                deleted: false,
+            }],
+            image_edits: vec![],
+            added_texts: vec![
+                AddedTextBox {
+                    id: "txt-dup-b".to_string(),
+                    page_number: 1,
+                    x: 80.0,
+                    y: 420.0,
+                    width: 220.0,
+                    height: 36.0,
+                    text: "DupOnlyAfterReorder".to_string(),
+                    font_path: None,
+                    font_size: 14.0,
+                    color: "#008000".to_string(),
+                    align: "left".to_string(),
+                    rotation: 0.0,
+                },
+                AddedTextBox {
+                    id: "txt-orig-b".to_string(),
+                    page_number: 2,
+                    x: 80.0,
+                    y: 420.0,
+                    width: 220.0,
+                    height: 36.0,
+                    text: "OrigOnlyAfterReorder".to_string(),
+                    font_path: None,
+                    font_size: 14.0,
+                    color: "#800000".to_string(),
+                    align: "left".to_string(),
+                    rotation: 0.0,
+                },
+            ],
+            added_images: vec![],
+            added_shapes: vec![],
+            added_annotations: vec![],
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(res_b.page_count, 2);
+
+        let out_b_p1 = inspect_editor_page(&out_b, 1).await.unwrap();
+        let out_b_p2 = inspect_editor_page(&out_b, 2).await.unwrap();
+        let b_p1_texts: String = out_b_p1.text_runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>().join(" | ");
+        let b_p2_texts: String = out_b_p2.text_runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>().join(" | ");
+
+        // Out page 1 (dup) must NOT be corrupted by out page 2's native edit!
+        assert!(b_p1_texts.contains("OriginalPage1Native"), "b_p1 lost native text: {b_p1_texts}");
+        assert!(b_p1_texts.contains("DupOnlyAfterReorder"), "b_p1 missing its added text: {b_p1_texts}");
+        assert!(!b_p1_texts.contains("OrigAfterReorder"), "b_p2 native edit leaked into b_p1: {b_p1_texts}");
+        assert!(!b_p1_texts.contains("OrigOnlyAfterReorder"), "b_p2 added text leaked into b_p1: {b_p1_texts}");
+
+        // Out page 2 (orig) must have its modified native text + added text only
+        assert!(b_p2_texts.contains("OrigAfterReorder"), "b_p2 missing modified native text: {b_p2_texts}");
+        assert!(b_p2_texts.contains("OrigOnlyAfterReorder"), "b_p2 missing its added text: {b_p2_texts}");
+        assert!(!b_p2_texts.contains("OriginalPage1Native"), "b_p2 still has old native text: {b_p2_texts}");
+        assert!(!b_p2_texts.contains("DupOnlyAfterReorder"), "b_p1 added text leaked into b_p2: {b_p2_texts}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
