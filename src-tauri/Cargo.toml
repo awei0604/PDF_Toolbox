@@ -24,3 +24,4 @@ lopdf = "0.34"
 flate2 = "1.1"
 base64 = "0.23"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+office2pdf = { version = "0.12", default-features = false }

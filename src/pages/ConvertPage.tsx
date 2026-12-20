@@ -345,16 +345,16 @@ export default function ConvertPage({ isDragging }: ConvertPageProps) {
             <div className="path-bar">
               <div className="file-info">
                 <div className="file-name">
-                  本機轉換引擎：LibreOffice{" "}
+                  本機轉換引擎：{officeEngine?.name ?? "內建 office2pdf"}{" "}
                   {officeEngine?.version ? `v${officeEngine.version}` : ""}
                 </div>
                 <div className="file-sub" title={officeEngine?.executablePath ?? undefined}>
                   {checkingOfficeEngine
-                    ? "正在偵測本機 LibreOffice 執行檔與版本..."
+                    ? "正在檢查本機轉換引擎狀態..."
                     : officeEngine?.available
-                      ? `${officeEngine.executablePath ?? ""} · 授權：${officeEngine.license} · 完全本機離線轉換`
+                      ? `授權：${officeEngine.license}${officeEngine.bundled ? " · 免安裝內建引擎" : ""}${officeEngine.note ? ` · ${officeEngine.note}` : ""}`
                       : officeEngine?.note ??
-                        "未偵測到本機 LibreOffice。請安裝 LibreOffice 7.0+ 後再點擊重新檢查。"}
+                        "目前沒有可用的本機轉換引擎。"}
                 </div>
               </div>
               <div className="btn-group">
@@ -382,9 +382,6 @@ export default function ConvertPage({ isDragging }: ConvertPageProps) {
                   重新檢查引擎
                 </button>
               </div>
-            </div>
-            <div className="notice notice-warn" style={{ marginTop: 8 }}>
-              提醒：轉換完全於本機離線執行，不會上傳文件。若原文件使用系統未安裝之特殊字型、複雜巨集或嵌入式物件，排版結果可能與 Microsoft Office 顯示略有差異。
             </div>
           </section>
         )}

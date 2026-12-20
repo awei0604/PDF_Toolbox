@@ -1,7 +1,8 @@
 use crate::engines::libreoffice::{
     default_timeout_secs, validate_office_source_file, validate_output_dir_writable,
-    LibreOfficeAdapter, LibreOfficeConvertInput, OfficeDocKind, OfficeErrorCategory,
+    LibreOfficeAdapter, LibreOfficeConvertInput, OfficeConvertError, OfficeErrorCategory,
 };
+use crate::engines::office_rust;
 use crate::engines::qpdf::{QpdfAdapter, QpdfInput};
 use crate::engines::{CancellationToken, EngineStatus, PdfEngineAdapter};
 use crate::fs_safe::{commit_temp_to_output, resolve_safe_output_path};
@@ -65,12 +66,14 @@ pub struct OfficeConvertBatchFinishedEvent {
 
 #[tauri::command]
 pub async fn inspect_office_engine() -> Result<EngineStatus, String> {
-    let adapter = LibreOfficeAdapter::new();
-    Ok(adapter.inspect().await)
+    let lo = LibreOfficeAdapter::new();
+    let lo_status = lo.inspect().await;
+    Ok(office_rust::inspect_builtin_engine(Some(&lo_status)))
 }
 
 #[tauri::command]
 pub async fn inspect_office_files(paths: Vec<String>) -> Result<Vec<OfficeFileMeta>, String> {
+    use crate::engines::libreoffice::OfficeDocKind;
     tokio::task::spawn_blocking(move || {
         let mut results = Vec::with_capacity(paths.len());
         for raw_path in paths {
@@ -124,16 +127,6 @@ pub async fn start_office_to_pdf_batch(
         return Err("請至少選取一個 Word 或 PowerPoint 檔案。".to_string());
     }
 
-    // Pre-check engine availability before spawning background batch.
-    let lo = LibreOfficeAdapter::new();
-    let status = lo.inspect().await;
-    if !status.available {
-        let note = status
-            .note
-            .unwrap_or_else(|| "未偵測到可用的本機 LibreOffice 轉換引擎。".to_string());
-        return Err(format!("[環境問題] {note}"));
-    }
-
     let output_dir_opt = request.output_dir.as_deref().map(PathBuf::from);
     if let Some(ref dir) = output_dir_opt {
         validate_output_dir_writable(dir)
@@ -179,13 +172,21 @@ pub async fn start_office_to_pdf_batch(
                 continue;
             }
 
+            let item_path = Path::new(&item.path);
+            let use_builtin = office_rust::supports_builtin_office_format(item_path);
+            let stage_msg = if use_builtin {
+                "正在使用內建 office2pdf 引擎轉換..."
+            } else {
+                "正在啟動本機 LibreOffice 轉換舊版格式..."
+            };
+
             let _ = app.emit(
                 "office-convert-progress",
                 OfficeConvertProgressEvent {
                     batch_id: batch_id_for_task.clone(),
                     item_id: item.id.clone(),
                     status: "processing".to_string(),
-                    stage: Some("正在啟動本機 LibreOffice 轉換...".to_string()),
+                    stage: Some(stage_msg.to_string()),
                     output_path: None,
                     output_bytes: None,
                     page_count: None,
@@ -198,7 +199,7 @@ pub async fn start_office_to_pdf_batch(
             let res = convert_single_office_file_verified(
                 &lo,
                 &qpdf,
-                Path::new(&item.path),
+                item_path,
                 output_dir_opt.as_deref(),
                 cancel_token.clone(),
             )
@@ -292,9 +293,7 @@ pub(crate) async fn convert_single_office_file_verified(
     source_path: &Path,
     output_dir_override: Option<&Path>,
     cancel: CancellationToken,
-) -> Result<(PathBuf, u64, u32), crate::engines::libreoffice::OfficeConvertError> {
-    use crate::engines::libreoffice::OfficeConvertError;
-
+) -> Result<(PathBuf, u64, u32), OfficeConvertError> {
     let (doc_kind, _) = validate_office_source_file(source_path)?;
 
     let effective_dir = output_dir_override
@@ -308,20 +307,35 @@ pub(crate) async fn convert_single_office_file_verified(
         })?;
     validate_output_dir_writable(&effective_dir)?;
 
-    let conv_out = lo
-        .convert_single(
-            &LibreOfficeConvertInput {
-                input_path: source_path.to_path_buf(),
-                output_dir: effective_dir.clone(),
-                doc_kind,
-                timeout_secs: default_timeout_secs(),
-            },
+    let (temp_root, temp_pdf) = if office_rust::supports_builtin_office_format(source_path) {
+        let (root, pdf, _warnings) = office_rust::convert_with_office2pdf(
+            source_path,
+            default_timeout_secs(),
             cancel.clone(),
         )
         .await?;
-
-    let temp_root = conv_out.temp_root_dir;
-    let temp_pdf = conv_out.temp_pdf_path;
+        (root, pdf)
+    } else {
+        let lo_status = lo.inspect().await;
+        if !lo_status.available {
+            return Err(OfficeConvertError::environment(
+                "此檔案為舊版二進位格式（.doc / .ppt），需要本機 LibreOffice 才能轉換。",
+                "內建引擎已免安裝支援 .docx / .pptx；如需轉換舊版格式，請安裝 LibreOffice 7.0+ 或於 Office 另存為 .docx / .pptx。",
+            ));
+        }
+        let conv_out = lo
+            .convert_single(
+                &LibreOfficeConvertInput {
+                    input_path: source_path.to_path_buf(),
+                    output_dir: effective_dir.clone(),
+                    doc_kind,
+                    timeout_secs: default_timeout_secs(),
+                },
+                cancel.clone(),
+            )
+            .await?;
+        (conv_out.temp_root_dir, conv_out.temp_pdf_path)
+    };
 
     // Output file validation: exists, non-empty, valid PDF structure, page_count >= 1
     let output_bytes = match fs::metadata(&temp_pdf) {

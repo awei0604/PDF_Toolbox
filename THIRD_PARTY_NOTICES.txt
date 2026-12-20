@@ -54,9 +54,13 @@ Copyright (c) Mozilla and individual contributors.
 - image (MIT OR Apache-2.0)
 - flate2 (MIT OR Apache-2.0)
 - base64 (MIT OR Apache-2.0)
+- office2pdf 0.12.1 (Apache-2.0) — https://github.com/developer0hye/office2pdf (pure-Rust DOCX/PPTX/XLSX to PDF via Typst, Apache-2.0)
 
 ------------------------------------------------------------------------
-5. Optional External Engine (NOT Bundled)
+5. Optional External Engines (NOT Bundled)
 ------------------------------------------------------------------------
-Ghostscript (GNU AGPLv3 / Artifex Commercial License) is NOT bundled
-with PDF Toolbox. It is only detected if separately installed by the user.
+- Ghostscript (GNU AGPLv3 / Artifex Commercial License) is NOT bundled
+  with PDF Toolbox. It is only detected if separately installed by the user.
+- LibreOffice (MPL-2.0) is NOT bundled with PDF Toolbox. It is only used as
+  an optional fallback for legacy .doc / .ppt files if separately installed
+  by the user.

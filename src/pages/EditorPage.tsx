@@ -1765,7 +1765,7 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
                       itBaseline >= run.y - tolY && itBaseline <= run.y + run.height + tolY;
                     return inX && inY;
                   });
-                  if (matched.length > 0 && !edit) {
+                  if (matched.length > 0) {
                     boxX = Math.min(...matched.map((m) => m.x));
                     boxRight = Math.max(...matched.map((m) => m.x + m.width));
                     const minBase = Math.min(...matched.map((m) => m.y));

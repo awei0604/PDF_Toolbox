@@ -454,18 +454,43 @@ pub async fn inspect_editor_document(source_path: &Path) -> Result<EditorDocumen
 }
 
 /// Inspects a single page's native text runs and image XObjects.
+/// Uses `ExtractSinglePageUncompressed` so the parsed `op_indices` match
+/// `build_clean_preview_page_pdf` 1:1 while avoiding full-document normalization.
 pub async fn inspect_editor_page(
     source_path: &Path,
     page_number: u32,
 ) -> Result<EditorPageObjects, String> {
+    if !source_path.is_file() {
+        return Err("找不到指定的 PDF 檔案。".to_string());
+    }
     let (_tx, cancel) = CancellationToken::pair();
-    let temp_norm = normalize_pdf_for_lopdf(source_path, cancel).await?;
+    let qpdf = QpdfAdapter::new(None);
+    let temp_page = create_temp_pdf_path(&format!("editor-inspect-{}", uuid::Uuid::new_v4()))
+        .map_err(|e| format!("無法建立頁面解析暫存檔：{e}"))?;
+
+    let qres = qpdf
+        .execute(
+            QpdfInput::ExtractSinglePageUncompressed {
+                input_path: source_path.to_path_buf(),
+                page_number,
+                output_path: temp_page.clone(),
+            },
+            cancel,
+        )
+        .await;
+    if let Err(err) = qres {
+        cleanup_temp_file(&temp_page);
+        return Err(format!("無法載入第 {page_number} 頁結構（可能已加密或檔案損毀）：{err}"));
+    }
+
     let res = tokio::task::spawn_blocking(move || {
-        let doc = Document::load(&temp_norm)
-            .map_err(|e| format!("無法解析 PDF 頁面：{e}"))?;
-        let out = extract_page_objects(&doc, page_number);
-        cleanup_temp_file(&temp_norm);
-        out
+        let doc = Document::load(&temp_page)
+            .map_err(|e| format!("無法解析 PDF 頁面：{e}"));
+        cleanup_temp_file(&temp_page);
+        let doc = doc?;
+        let mut out = extract_page_objects(&doc, 1)?;
+        out.page_number = page_number;
+        Ok::<EditorPageObjects, String>(out)
     })
     .await
     .map_err(|e| format!("頁面解析任務失敗：{e}"))?;

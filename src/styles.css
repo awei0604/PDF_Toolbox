@@ -828,14 +828,23 @@ body {
 }
 
 .thumb-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border: none;
   border-right: 1px solid var(--border-default);
   background-color: var(--bg-surface);
   color: var(--text-secondary);
-  padding: 0.35rem 0.15rem;
+  height: 28px;
+  padding: 0;
   font-size: 0.78rem;
   font-family: inherit;
   cursor: pointer;
+}
+
+.thumb-btn svg {
+  display: block;
+  flex-shrink: 0;
 }
 
 .thumb-btn:last-child {
@@ -1746,7 +1755,8 @@ body {
 }
 
 .editor-thumb-list .thumb-btn {
-  padding: 3px 2px;
+  height: 26px;
+  padding: 0;
   font-size: 11px;
   min-width: 0;
 }

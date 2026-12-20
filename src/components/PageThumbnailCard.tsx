@@ -2,6 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import type { RenderTask } from "pdfjs-dist";
 import type { ManagedPageItem } from "../types";
 import { acquirePdfDocument, scheduleThumbnailRender } from "../utils/pdfDocCache";
+import {
+  IconArrowDown,
+  IconArrowUp,
+  IconCopy,
+  IconRotateRight,
+  IconTrash,
+} from "./EditorIcons";
 
 interface PageThumbnailCardProps {
   item: ManagedPageItem;
@@ -183,18 +190,20 @@ export default function PageThumbnailCard({
           className="thumb-btn"
           disabled={disabled || index === 0}
           onClick={onMoveLeft}
-          title="往前移"
+          title="往上移"
+          aria-label="往上移"
         >
-          ←
+          <IconArrowUp size={14} />
         </button>
         <button
           type="button"
           className="thumb-btn"
           disabled={disabled || index === totalCount - 1}
           onClick={onMoveRight}
-          title="往後移"
+          title="往下移"
+          aria-label="往下移"
         >
-          →
+          <IconArrowDown size={14} />
         </button>
         <button
           type="button"
@@ -202,8 +211,9 @@ export default function PageThumbnailCard({
           disabled={disabled}
           onClick={onRotateRight}
           title="順時針旋轉 90 度"
+          aria-label="順時針旋轉 90 度"
         >
-          旋轉
+          <IconRotateRight size={14} />
         </button>
         <button
           type="button"
@@ -211,8 +221,9 @@ export default function PageThumbnailCard({
           disabled={disabled}
           onClick={onDuplicate}
           title="複製此頁"
+          aria-label="複製此頁"
         >
-          複製
+          <IconCopy size={14} />
         </button>
         <button
           type="button"
@@ -220,8 +231,9 @@ export default function PageThumbnailCard({
           disabled={disabled || totalCount <= 1}
           onClick={onDelete}
           title="刪除此頁"
+          aria-label="刪除此頁"
         >
-          刪除
+          <IconTrash size={14} />
         </button>
       </div>
     </div>
