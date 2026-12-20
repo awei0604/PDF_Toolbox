@@ -127,7 +127,7 @@ impl PdfEngineAdapter for GhostscriptAdapter {
                 executable_path: None,
                 license: "AGPL-3.0 / Commercial".to_string(),
                 bundled: false,
-                note: Some("未偵測到系統 Ghostscript；依授權政策不納入預設發行包。".to_string()),
+                note: Some("未偵測到系統 Ghostscript。".to_string()),
             };
         };
 

@@ -122,7 +122,7 @@ impl PdfEngineAdapter for NativePdfImageAdapter {
             executable_path: None,
             license: "MIT / Apache-2.0".to_string(),
             bundled: true,
-            note: Some("內建於主程式，支援圖片 DPI 降採樣與 JPEG 重編碼，保留文字與向量圖。".to_string()),
+            note: Some("支援圖片 DPI 降採樣與 JPEG 重編碼".to_string()),
         }
     }
 

@@ -744,6 +744,7 @@ body {
 }
 
 .thumb-card {
+  position: relative;
   border: 1px solid var(--border-default);
   background-color: var(--bg-surface);
   display: flex;
@@ -758,6 +759,32 @@ body {
 .thumb-card.drag-target {
   border-color: var(--accent);
   background-color: var(--accent-subtle);
+}
+
+.thumb-card.dragging-self {
+  opacity: 0.45;
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.16);
+}
+
+.thumb-card.insert-before::before,
+.thumb-card.insert-after::after {
+  content: "";
+  position: absolute;
+  left: -2px;
+  right: -2px;
+  height: 3px;
+  background-color: #2563eb;
+  border-radius: 2px;
+  z-index: 10;
+  pointer-events: none;
+}
+
+.thumb-card.insert-before::before {
+  top: -7px;
+}
+
+.thumb-card.insert-after::after {
+  bottom: -7px;
 }
 
 .thumb-select-area {
@@ -1797,6 +1824,8 @@ body {
 }
 
 .editor-context-bar {
+  position: relative;
+  z-index: 45;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -1852,6 +1881,30 @@ body {
 
 .editor-context-select .custom-select-label {
   text-align: left;
+}
+
+.editor-context-select .custom-select-menu {
+  left: 0;
+  right: auto;
+  width: 240px;
+  min-width: 100%;
+  max-width: min(260px, 70vw);
+  max-height: 240px;
+  overflow-y: auto;
+  display: block;
+  z-index: 60;
+  padding: 4px;
+}
+
+.editor-context-select .custom-select-option {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  font-size: 12px;
+  line-height: 1.25;
+  box-sizing: border-box;
 }
 
 .editor-context-color {
@@ -1924,57 +1977,72 @@ body {
 
 .editor-hit-text {
   position: absolute;
-  border: 1px dashed transparent;
-  cursor: pointer;
+  outline: 1px dashed transparent;
+  outline-offset: 0;
+  cursor: default;
   box-sizing: border-box;
 }
 
 .editor-hit-text:hover {
-  border-color: #60a5fa;
-  background: rgba(37, 99, 235, 0.06);
+  outline-color: #60a5fa;
+  background: rgba(37, 99, 235, 0.05);
 }
 
 .editor-hit-text.selected {
-  border: 1.5px solid #2563eb;
-  background: rgba(37, 99, 235, 0.08);
+  outline: 1.5px solid #2563eb;
+  background: rgba(37, 99, 235, 0.06);
 }
 
 .editor-hit-text.modified {
   background: transparent;
-  border-color: #16a34a;
-}
-
-.editor-hit-text.deleted {
-  background: rgba(239, 68, 68, 0.14);
-  border-color: #dc2626;
-  text-decoration: line-through;
+  outline-color: transparent;
 }
 
 .editor-modified-preview {
   display: block;
+  margin: 0;
+  padding: 0;
   white-space: pre;
-  line-height: 1.15;
+  overflow: visible;
 }
 
 .editor-hit-image {
   position: absolute;
   border: 1px dashed transparent;
-  cursor: pointer;
+  cursor: move;
   box-sizing: border-box;
 }
 
 .editor-hit-image:hover {
   border-color: #60a5fa;
+  background: rgba(37, 99, 235, 0.04);
 }
 
 .editor-hit-image.selected {
   border: 2px solid #2563eb;
-  background: rgba(37, 99, 235, 0.08);
+  background: rgba(37, 99, 235, 0.06);
 }
 
-.editor-hit-image.deleted {
-  background: rgba(239, 68, 68, 0.2);
-  border-color: #dc2626;
+.editor-hit-image.dragging {
+  opacity: 0.85;
+  border-style: dashed;
+}
+
+.editor-aspect-btn {
+  padding: 2px 6px;
+  font-size: 11px;
+  line-height: 1.25;
+  border: 1px solid var(--border-default);
+  border-radius: 4px;
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.editor-aspect-btn.active {
+  border-color: #2563eb;
+  background: rgba(37, 99, 235, 0.1);
+  color: #1d4ed8;
 }
 
 .editor-added-text {
@@ -2393,6 +2461,7 @@ body {
 .editor-native-inline-textarea,
 .editor-native-inline-textarea:focus,
 .editor-native-inline-textarea:focus-visible {
+  display: block;
   width: 100%;
   height: 100%;
   border: none !important;
@@ -2401,6 +2470,8 @@ body {
   border-radius: 0 !important;
   resize: none;
   overflow: hidden;
+  white-space: pre;
+  overflow-wrap: normal;
   padding: 0;
   margin: 0;
   background: transparent;

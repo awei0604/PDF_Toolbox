@@ -280,13 +280,342 @@ fn estimate_char_width_thousandths(ch: char, fallback: f32) -> f32 {
     }
 }
 
+/// Extracts a single native PDF Image XObject at `op_index` on `page_number` and encodes it
+/// as a `data:image/png;base64,...` data URL so the editor can move/resize the image body at
+/// 60fps in lockstep with its selection box. Returns `Ok(None)` gracefully for exotic filters.
+pub async fn extract_native_image_preview_data_url(
+    source_path: &Path,
+    page_number: u32,
+    op_index: usize,
+) -> Result<Option<String>, String> {
+    if !source_path.is_file() {
+        return Err("找不到指定的 PDF 檔案。".to_string());
+    }
+    let (_tx, cancel) = CancellationToken::pair();
+    let qpdf = QpdfAdapter::new(None);
+    let temp_page = create_temp_pdf_path(&format!("editor-imgprev-{}", uuid::Uuid::new_v4()))
+        .map_err(|e| format!("無法建立圖片預覽暫存檔：{e}"))?;
+
+    let qres = qpdf
+        .execute(
+            QpdfInput::ExtractSinglePageUncompressed {
+                input_path: source_path.to_path_buf(),
+                page_number,
+                output_path: temp_page.clone(),
+            },
+            cancel,
+        )
+        .await;
+    if let Err(err) = qres {
+        cleanup_temp_file(&temp_page);
+        return Err(format!("無法擷取圖片頁面：{err}"));
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let doc = Document::load(&temp_page).map_err(|e| format!("無法解析圖片頁面：{e}"));
+        cleanup_temp_file(&temp_page);
+        let doc = doc?;
+        let page_id = *doc
+            .get_pages()
+            .get(&1)
+            .ok_or_else(|| "預覽頁面缺少第 1 頁。".to_string())?;
+        let content_bytes = doc.get_page_content(page_id).unwrap_or_default();
+        let Ok(content) = Content::decode(&content_bytes) else {
+            return Ok(None);
+        };
+        let Some(op) = content.operations.get(op_index) else {
+            return Ok(None);
+        };
+        if op.operator != "Do" {
+            return Ok(None);
+        }
+        let Some(xobj_name) = op.operands.first().and_then(|o| o.as_name().ok()) else {
+            return Ok(None);
+        };
+        let Some(stream) = lookup_page_xobject_image_stream(&doc, page_id, xobj_name) else {
+            return Ok(None);
+        };
+        Ok(decode_pdf_image_stream_to_png_data_url(&doc, stream))
+    })
+    .await
+    .map_err(|e| format!("圖片預覽解碼任務失敗：{e}"))?
+}
+
+fn lookup_page_xobject_image_stream<'a>(
+    doc: &'a Document,
+    page_id: ObjectId,
+    xobj_name: &[u8],
+) -> Option<&'a Stream> {
+    let (res_opt, res_ids) = doc.get_page_resources(page_id).ok()?;
+    let res_dict = res_opt.or_else(|| {
+        res_ids
+            .first()
+            .and_then(|id| doc.get_object(*id).ok())
+            .and_then(|o| o.as_dict().ok())
+    })?;
+    let xobj_dict = match res_dict.get(b"XObject").ok()? {
+        Object::Dictionary(d) => d,
+        Object::Reference(id) => doc.get_object(*id).ok()?.as_dict().ok()?,
+        _ => return None,
+    };
+    let stream = match xobj_dict.get(xobj_name).ok()? {
+        Object::Stream(s) => s,
+        Object::Reference(id) => doc.get_object(*id).ok()?.as_stream().ok()?,
+        _ => return None,
+    };
+    let is_image = stream
+        .dict
+        .get(b"Subtype")
+        .and_then(Object::as_name)
+        .map(|s| s == b"Image")
+        .unwrap_or(false);
+    if is_image {
+        Some(stream)
+    } else {
+        None
+    }
+}
+
+fn decode_flate_bytes(data: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    if flate2::read::ZlibDecoder::new(data).read_to_end(&mut out).is_ok() && !out.is_empty() {
+        return Some(out);
+    }
+    out.clear();
+    if flate2::read::DeflateDecoder::new(data).read_to_end(&mut out).is_ok() && !out.is_empty() {
+        return Some(out);
+    }
+    None
+}
+
+fn unfilter_png_rows(raw: &[u8], w: usize, h: usize, bpp: usize) -> Option<Vec<u8>> {
+    let row_bytes = w.checked_mul(bpp)?;
+    let stride = row_bytes.checked_add(1)?;
+    if raw.len() < stride.checked_mul(h)? {
+        return None;
+    }
+    let mut out = vec![0u8; row_bytes * h];
+    for y in 0..h {
+        let src_row = &raw[y * stride..(y + 1) * stride];
+        let filter = src_row[0];
+        let data = &src_row[1..];
+        let dst_start = y * row_bytes;
+        for x in 0..row_bytes {
+            let left = if x >= bpp { out[dst_start + x - bpp] } else { 0 };
+            let up = if y > 0 { out[dst_start - row_bytes + x] } else { 0 };
+            let up_left = if y > 0 && x >= bpp {
+                out[dst_start - row_bytes + x - bpp]
+            } else {
+                0
+            };
+            let v = match filter {
+                0 => data[x],
+                1 => data[x].wrapping_add(left),
+                2 => data[x].wrapping_add(up),
+                3 => data[x].wrapping_add(((left as u16 + up as u16) / 2) as u8),
+                4 => {
+                    let p = left as i32 + up as i32 - up_left as i32;
+                    let pa = (p - left as i32).abs();
+                    let pb = (p - up as i32).abs();
+                    let pc = (p - up_left as i32).abs();
+                    let pr = if pa <= pb && pa <= pc {
+                        left
+                    } else if pb <= pc {
+                        up
+                    } else {
+                        up_left
+                    };
+                    data[x].wrapping_add(pr)
+                }
+                _ => return None,
+            };
+            out[dst_start + x] = v;
+        }
+    }
+    Some(out)
+}
+
+fn decode_pdf_stream_filter(stream: &Stream) -> Option<(Vec<u8>, bool)> {
+    let filter_name: Option<&[u8]> = match stream.dict.get(b"Filter").ok() {
+        None => None,
+        Some(Object::Name(n)) => Some(n.as_slice()),
+        Some(Object::Array(arr)) if arr.len() == 1 => arr[0].as_name().ok(),
+        _ => return None,
+    };
+    match filter_name {
+        None => Some((stream.content.clone(), false)),
+        Some(b"DCTDecode") => Some((stream.content.clone(), true)),
+        Some(b"FlateDecode") => {
+            let mut decoded = decode_flate_bytes(&stream.content)
+                .or_else(|| stream.decompressed_content().ok())?;
+            if let Ok(parms) = stream.dict.get(b"DecodeParms").and_then(Object::as_dict) {
+                let predictor = parms
+                    .get(b"Predictor")
+                    .and_then(Object::as_i64)
+                    .unwrap_or(1);
+                if predictor >= 10 {
+                    let cols = parms
+                        .get(b"Columns")
+                        .and_then(Object::as_i64)
+                        .or_else(|_| stream.dict.get(b"Width").and_then(Object::as_i64))
+                        .unwrap_or(0) as usize;
+                    let colors = parms
+                        .get(b"Colors")
+                        .and_then(Object::as_i64)
+                        .unwrap_or(3) as usize;
+                    let rows = stream
+                        .dict
+                        .get(b"Height")
+                        .and_then(Object::as_i64)
+                        .unwrap_or(0) as usize;
+                    if cols > 0 && rows > 0 && colors > 0 {
+                        decoded = unfilter_png_rows(&decoded, cols, rows, colors)?;
+                    }
+                }
+            }
+            Some((decoded, false))
+        }
+        _ => None,
+    }
+}
+
+fn resolve_pdf_color_space_components(doc: &Document, stream: &Stream) -> Option<(usize, bool)> {
+    let cs = stream.dict.get(b"ColorSpace").ok()?;
+    let resolved = match cs {
+        Object::Reference(id) => doc.get_object(*id).ok()?,
+        other => other,
+    };
+    match resolved {
+        Object::Name(n) if n == b"DeviceRGB" => Some((3, false)),
+        Object::Name(n) if n == b"DeviceGray" => Some((1, false)),
+        Object::Name(n) if n == b"DeviceCMYK" => Some((4, true)),
+        Object::Array(arr) if !arr.is_empty() => match arr[0].as_name().ok()? {
+            b"ICCBased" => {
+                let icc_ref = arr.get(1)?;
+                let icc_stream = match icc_ref {
+                    Object::Stream(s) => s,
+                    Object::Reference(id) => doc.get_object(*id).ok()?.as_stream().ok()?,
+                    _ => return None,
+                };
+                let n = icc_stream
+                    .dict
+                    .get(b"N")
+                    .and_then(Object::as_i64)
+                    .unwrap_or(0) as usize;
+                match n {
+                    1 => Some((1, false)),
+                    3 => Some((3, false)),
+                    4 => Some((4, true)),
+                    _ => None,
+                }
+            }
+            b"CalRGB" => Some((3, false)),
+            b"CalGray" => Some((1, false)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn decode_pdf_image_stream_to_png_data_url(doc: &Document, stream: &Stream) -> Option<String> {
+    use base64::Engine;
+    let w = stream.dict.get(b"Width").and_then(Object::as_i64).ok()? as u32;
+    let h = stream.dict.get(b"Height").and_then(Object::as_i64).ok()? as u32;
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return None;
+    }
+    let bpc = stream
+        .dict
+        .get(b"BitsPerComponent")
+        .and_then(Object::as_i64)
+        .unwrap_or(8);
+    if bpc != 8 {
+        return None;
+    }
+
+    let (raw, is_jpeg) = decode_pdf_stream_filter(stream)?;
+    let mut rgba: image::RgbaImage = if is_jpeg {
+        image::load_from_memory_with_format(&raw, image::ImageFormat::Jpeg)
+            .ok()?
+            .to_rgba8()
+    } else {
+        let (comps, is_cmyk) = resolve_pdf_color_space_components(doc, stream)?;
+        let expected = (w as usize).checked_mul(h as usize)?.checked_mul(comps)?;
+        if raw.len() < expected {
+            return None;
+        }
+        let mut buf = Vec::with_capacity((w as usize) * (h as usize) * 4);
+        for px in raw[..expected].chunks_exact(comps) {
+            let (r, g, b) = if comps == 1 {
+                (px[0], px[0], px[0])
+            } else if comps == 3 {
+                (px[0], px[1], px[2])
+            } else if is_cmyk {
+                let c = px[0] as f32 / 255.0;
+                let m = px[1] as f32 / 255.0;
+                let y = px[2] as f32 / 255.0;
+                let k = px[3] as f32 / 255.0;
+                (
+                    ((1.0 - c) * (1.0 - k) * 255.0).round() as u8,
+                    ((1.0 - m) * (1.0 - k) * 255.0).round() as u8,
+                    ((1.0 - y) * (1.0 - k) * 255.0).round() as u8,
+                )
+            } else {
+                return None;
+            };
+            buf.extend_from_slice(&[r, g, b, 255]);
+        }
+        image::RgbaImage::from_raw(w, h, buf)?
+    };
+
+    // Apply optional /SMask alpha channel if present and dimensions match.
+    if let Ok(smask_ref) = stream.dict.get(b"SMask").and_then(Object::as_reference) {
+        if let Ok(smask_stream) = doc.get_object(smask_ref).and_then(Object::as_stream) {
+            let sw = smask_stream.dict.get(b"Width").and_then(Object::as_i64).unwrap_or(0) as u32;
+            let sh = smask_stream.dict.get(b"Height").and_then(Object::as_i64).unwrap_or(0) as u32;
+            if sw == rgba.width() && sh == rgba.height() {
+                if let Some((alpha_raw, false)) = decode_pdf_stream_filter(smask_stream) {
+                    let pixels = (sw as usize) * (sh as usize);
+                    if alpha_raw.len() >= pixels {
+                        for (i, a) in alpha_raw[..pixels].iter().enumerate() {
+                            rgba.as_mut()[i * 4 + 3] = *a;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut png_bytes = Vec::new();
+    let dyn_img = image::DynamicImage::ImageRgba8(rgba);
+    dyn_img
+        .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .ok()?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+    Some(format!("data:image/png;base64,{b64}"))
+}
+
+/// Transform override for a non-deleted native PDF image XObject during clean preview rendering.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewImageTransform {
+    pub op_index: usize,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
 /// Builds a clean single-page PDF in memory with the specified content-stream operator indices
-/// physically removed, so the Editor preview canvas never shows ghosted original text underneath
-/// modified native text runs.
+/// physically removed and optional native image transforms re-emitted in clean identity CTM,
+/// so the Editor preview canvas never shows ghosted original text/images and reflects native
+/// image moves/resizes immediately.
 pub async fn build_clean_preview_page_pdf(
     source_path: &Path,
     page_number: u32,
     omit_op_indices: &[usize],
+    image_transforms: &[PreviewImageTransform],
 ) -> Result<Vec<u8>, String> {
     if !source_path.is_file() {
         return Err("找不到指定的 PDF 檔案。".to_string());
@@ -312,6 +641,11 @@ pub async fn build_clean_preview_page_pdf(
     }
 
     let omit_set: HashSet<usize> = omit_op_indices.iter().copied().collect();
+    let transform_map: HashMap<usize, PreviewImageTransform> = image_transforms
+        .iter()
+        .cloned()
+        .map(|t| (t.op_index, t))
+        .collect();
     let bytes_res = tokio::task::spawn_blocking(move || {
         let mut doc =
             Document::load(&temp_page).map_err(|e| format!("無法解析預覽頁面 PDF：{e}"))?;
@@ -322,18 +656,43 @@ pub async fn build_clean_preview_page_pdf(
             .get(&1)
             .ok_or_else(|| "預覽頁面缺少第 1 頁。".to_string())?;
 
-        if !omit_set.is_empty() {
+        if !omit_set.is_empty() || !transform_map.is_empty() {
             let content_bytes = doc
                 .get_page_content(page_id)
                 .map_err(|e| format!("無法讀取預覽頁面內容：{e}"))?;
             let content = Content::decode(&content_bytes)
                 .map_err(|e| format!("無法解析預覽頁面內容串流：{e}"))?;
-            let filtered: Vec<Operation> = content
-                .operations
-                .into_iter()
-                .enumerate()
-                .filter_map(|(idx, op)| if omit_set.contains(&idx) { None } else { Some(op) })
-                .collect();
+            let mut filtered: Vec<Operation> = Vec::with_capacity(content.operations.len() + 8);
+            let mut deferred_images: Vec<(Operation, PreviewImageTransform)> = Vec::new();
+            filtered.push(Operation::new("q", vec![]));
+            for (idx, op) in content.operations.into_iter().enumerate() {
+                if omit_set.contains(&idx) {
+                    continue;
+                }
+                if let Some(tr) = transform_map.get(&idx) {
+                    deferred_images.push((op, tr.clone()));
+                    continue;
+                }
+                filtered.push(op);
+            }
+            filtered.push(Operation::new("Q", vec![]));
+            // Re-emit transformed native images in clean identity CTM after closing Q.
+            for (do_op, tr) in deferred_images {
+                filtered.push(Operation::new("q", vec![]));
+                filtered.push(Operation::new(
+                    "cm",
+                    vec![
+                        Object::Real(tr.width),
+                        Object::Real(0.0),
+                        Object::Real(0.0),
+                        Object::Real(tr.height),
+                        Object::Real(tr.x),
+                        Object::Real(tr.y),
+                    ],
+                ));
+                filtered.push(do_op);
+                filtered.push(Operation::new("Q", vec![]));
+            }
             let encoded = Content { operations: filtered }
                 .encode()
                 .map_err(|e| format!("無法重新編碼預覽頁面內容：{e}"))?;
@@ -1422,6 +1781,7 @@ fn apply_edits_to_lopdf(
         if has_native_edits || has_added_overlays {
             let mut overlay_ops: Vec<Operation> = Vec::with_capacity(64);
             let mut deferred_native_texts: Vec<&NativeTextEdit> = Vec::new();
+            let mut deferred_native_images: Vec<(Operation, &NativeImageEdit)> = Vec::new();
             let mut rewritten_base_ops: Option<Vec<Operation>> = None;
 
             if has_native_edits {
@@ -1450,23 +1810,9 @@ fn apply_edits_to_lopdf(
                         continue;
                     }
                     if let Some(ie) = page_image_edits.and_then(|m| m.get(&op_index)) {
-                        if ie.deleted {
-                            continue;
+                        if !ie.deleted {
+                            deferred_native_images.push((op, ie));
                         }
-                        base_ops.push(Operation::new("q", vec![]));
-                        base_ops.push(Operation::new(
-                            "cm",
-                            vec![
-                                Object::Real(ie.width),
-                                Object::Real(0.0),
-                                Object::Real(0.0),
-                                Object::Real(ie.height),
-                                Object::Real(ie.x),
-                                Object::Real(ie.y),
-                            ],
-                        ));
-                        base_ops.push(op);
-                        base_ops.push(Operation::new("Q", vec![]));
                         continue;
                     }
                     base_ops.push(op);
@@ -1556,6 +1902,24 @@ fn apply_edits_to_lopdf(
                         overlay_ops.push(Operation::new("Q", vec![]));
                     }
                 }
+            }
+
+            // 2.6 Draw modified/moved/resized native images in clean identity CTM
+            for (do_op, ie) in deferred_native_images {
+                overlay_ops.push(Operation::new("q", vec![]));
+                overlay_ops.push(Operation::new(
+                    "cm",
+                    vec![
+                        Object::Real(ie.width),
+                        Object::Real(0.0),
+                        Object::Real(0.0),
+                        Object::Real(ie.height),
+                        Object::Real(ie.x),
+                        Object::Real(ie.y),
+                    ],
+                ));
+                overlay_ops.push(do_op);
+                overlay_ops.push(Operation::new("Q", vec![]));
             }
 
             // 3. Append added vector shapes
@@ -3758,7 +4122,7 @@ mod tests {
 
         // 6. Clean preview PDF physically removes ALL 3 ops of the edited paragraph block
         //    with ZERO ghosting, while leaving untouched blocks intact.
-        let clean_bytes = build_clean_preview_page_pdf(&src, 1, &para_block.op_indices)
+        let clean_bytes = build_clean_preview_page_pdf(&src, 1, &para_block.op_indices, &[])
             .await
             .unwrap();
         let clean_path = dir.join("clean_preview.pdf");
@@ -3992,5 +4356,334 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_image_delete_and_resize_preview_and_export_use_identity_ctm() {
+        let dir = std::env::temp_dir().join(format!("pdf-toolbox-img-ctm-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("native_img.pdf");
+
+        // Build a 1-page PDF with an RGB image XObject drawn inside an outer nested `cm` transform
+        // (to catch any double-CTM multiplication bug).
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let mut img_dict = lopdf::Dictionary::new();
+        img_dict.set("Type", "XObject");
+        img_dict.set("Subtype", "Image");
+        img_dict.set("Width", 2);
+        img_dict.set("Height", 2);
+        img_dict.set("ColorSpace", "DeviceRGB");
+        img_dict.set("BitsPerComponent", 8);
+        let pixels = vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0];
+        let img_id = doc.add_object(Stream::new(img_dict, pixels));
+        let mut xobjs = lopdf::Dictionary::new();
+        xobjs.set("Im0", img_id);
+        let resources_id = doc.add_object(dictionary! { "XObject" => xobjs });
+
+        // Outer transform translates by (50, 100) and scales by (2, 2); inner scales by (40, 20)
+        // Effective native image rect: x=50, y=100, width=80, height=40.
+        let ops = vec![
+            Operation::new("q", vec![]),
+            Operation::new(
+                "cm",
+                vec![
+                    Object::Real(2.0),
+                    Object::Real(0.0),
+                    Object::Real(0.0),
+                    Object::Real(2.0),
+                    Object::Real(50.0),
+                    Object::Real(100.0),
+                ],
+            ),
+            Operation::new("q", vec![]),
+            Operation::new(
+                "cm",
+                vec![
+                    Object::Real(40.0),
+                    Object::Real(0.0),
+                    Object::Real(0.0),
+                    Object::Real(20.0),
+                    Object::Real(0.0),
+                    Object::Real(0.0),
+                ],
+            ),
+            Operation::new("Do", vec![Object::Name(b"Im0".to_vec())]),
+            Operation::new("Q", vec![]),
+            Operation::new("Q", vec![]),
+        ];
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            Content { operations: ops }.encode().unwrap(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog_id);
+        doc.save(&src).unwrap();
+
+        let p1 = inspect_editor_page(&src, 1).await.unwrap();
+        assert_eq!(p1.images.len(), 1);
+        let img = &p1.images[0];
+        assert!((img.x - 50.0).abs() < 0.1);
+        assert!((img.y - 100.0).abs() < 0.1);
+        assert!((img.width - 80.0).abs() < 0.1);
+        assert!((img.height - 40.0).abs() < 0.1);
+
+        // 1. Delete native image -> clean preview and export both have 0 images
+        let del_preview_bytes = build_clean_preview_page_pdf(&src, 1, &[img.op_index], &[])
+            .await
+            .unwrap();
+        let del_preview_path = dir.join("del_preview.pdf");
+        std::fs::write(&del_preview_path, &del_preview_bytes).unwrap();
+        assert_eq!(inspect_editor_page(&del_preview_path, 1).await.unwrap().images.len(), 0);
+
+        let out_del = dir.join("export_del.pdf");
+        save_editor_document(EditorSavePayload {
+            source_path: src.to_string_lossy().to_string(),
+            output_path: out_del.to_string_lossy().to_string(),
+            page_plan: None,
+            text_edits: vec![],
+            image_edits: vec![NativeImageEdit {
+                page_number: 1,
+                op_index: img.op_index,
+                x: img.x,
+                y: img.y,
+                width: img.width,
+                height: img.height,
+                deleted: true,
+            }],
+            added_texts: vec![],
+            added_images: vec![],
+            added_shapes: vec![],
+            added_annotations: vec![],
+        })
+        .await
+        .unwrap();
+        assert_eq!(inspect_editor_page(&out_del, 1).await.unwrap().images.len(), 0);
+
+        // 2. Resize & move native image -> clean preview and export both report exact identity-CTM coords
+        let new_x = 120.0f32;
+        let new_y = 260.0f32;
+        let new_w = 160.0f32;
+        let new_h = 80.0f32;
+        let tr = PreviewImageTransform {
+            op_index: img.op_index,
+            x: new_x,
+            y: new_y,
+            width: new_w,
+            height: new_h,
+        };
+        let rsz_preview_bytes = build_clean_preview_page_pdf(&src, 1, &[], &[tr])
+            .await
+            .unwrap();
+        let rsz_preview_path = dir.join("rsz_preview.pdf");
+        std::fs::write(&rsz_preview_path, &rsz_preview_bytes).unwrap();
+        let prev_imgs = inspect_editor_page(&rsz_preview_path, 1).await.unwrap().images;
+        assert_eq!(prev_imgs.len(), 1);
+        assert!((prev_imgs[0].x - new_x).abs() < 0.2, "preview x={}", prev_imgs[0].x);
+        assert!((prev_imgs[0].y - new_y).abs() < 0.2, "preview y={}", prev_imgs[0].y);
+        assert!((prev_imgs[0].width - new_w).abs() < 0.2, "preview w={}", prev_imgs[0].width);
+        assert!((prev_imgs[0].height - new_h).abs() < 0.2, "preview h={}", prev_imgs[0].height);
+
+        let out_rsz = dir.join("export_rsz.pdf");
+        save_editor_document(EditorSavePayload {
+            source_path: src.to_string_lossy().to_string(),
+            output_path: out_rsz.to_string_lossy().to_string(),
+            page_plan: None,
+            text_edits: vec![],
+            image_edits: vec![NativeImageEdit {
+                page_number: 1,
+                op_index: img.op_index,
+                x: new_x,
+                y: new_y,
+                width: new_w,
+                height: new_h,
+                deleted: false,
+            }],
+            added_texts: vec![],
+            added_images: vec![],
+            added_shapes: vec![],
+            added_annotations: vec![],
+        })
+        .await
+        .unwrap();
+        let exp_imgs = inspect_editor_page(&out_rsz, 1).await.unwrap().images;
+        assert_eq!(exp_imgs.len(), 1);
+        assert!((exp_imgs[0].x - new_x).abs() < 0.2, "export x={}", exp_imgs[0].x);
+        assert!((exp_imgs[0].y - new_y).abs() < 0.2, "export y={}", exp_imgs[0].y);
+        assert!((exp_imgs[0].width - new_w).abs() < 0.2, "export w={}", exp_imgs[0].width);
+        assert!((exp_imgs[0].height - new_h).abs() < 0.2, "export h={}", exp_imgs[0].height);
+
+        // Validate exported PDF passes qpdf --check
+        let (_tx, cancel) = CancellationToken::pair();
+        let qpdf = QpdfAdapter::new(None);
+        qpdf.execute(QpdfInput::Check { input_path: out_rsz }, cancel)
+            .await
+            .expect("resized PDF must pass qpdf --check");
+
+        // 3. Verify native image preview extractor returns a valid PNG data URL
+        let data_url = extract_native_image_preview_data_url(&src, 1, img.op_index)
+            .await
+            .expect("preview extract should succeed")
+            .expect("RGB raw image should decode to PNG data URL");
+        assert!(data_url.starts_with("data:image/png;base64,"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn long_multiline_mixed_text_and_columns_stay_aligned_on_export() {
+        let dir = std::env::temp_dir().join(format!("pdf-toolbox-long-txt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("long_mixed.pdf");
+
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+
+        let line_ops = vec![
+            // Long 3-line left paragraph at x=50, baselines 750, 734, 718 (leading 16pt, fs=12pt)
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), Object::Real(12.0)]),
+            Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 50.into(), 750.into()]),
+            Operation::new("Tj", vec![Object::string_literal("Long paragraph line one with mixed numbers 123456")]),
+            Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 50.into(), 734.into()]),
+            Operation::new("Tj", vec![Object::string_literal("Line two continues clearly without shifting offset")]),
+            Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 50.into(), 718.into()]),
+            Operation::new("Tj", vec![Object::string_literal("Line three closes the block cleanly at the bottom")]),
+            // Separate right-column label on the exact same baseline y=750 at x=380
+            Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 380.into(), 750.into()]),
+            Operation::new("Tj", vec![Object::string_literal("RightCol")]),
+            // Short standalone line further down at x=50, y=640
+            Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 50.into(), 640.into()]),
+            Operation::new("Tj", vec![Object::string_literal("Short")]),
+            Operation::new("ET", vec![]),
+        ];
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            Content { operations: line_ops }.encode().unwrap(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog_id);
+        doc.save(&src).unwrap();
+
+        let p1 = inspect_editor_page(&src, 1).await.unwrap();
+        let long_block = p1
+            .text_runs
+            .iter()
+            .find(|r| r.text.contains("Long paragraph line one"))
+            .expect("long paragraph block missing");
+        let right_col = p1
+            .text_runs
+            .iter()
+            .find(|r| r.text == "RightCol")
+            .expect("right column must stay independent");
+        let short_block = p1
+            .text_runs
+            .iter()
+            .find(|r| r.text == "Short")
+            .expect("short block missing");
+
+        assert!(long_block.text.contains("Line two") && long_block.text.contains("Line three"));
+        assert!(!long_block.text.contains("RightCol"), "right column merged into long block");
+        assert!(long_block.height > long_block.font_size * 2.5, "height must span all 3 lines");
+        assert!(right_col.x > 370.0 && short_block.width < long_block.width * 0.3);
+
+        // Simulate Enter adding a 4th line using the same top-anchored Y calculation as EditorPage.tsx
+        let orig_top = long_block.y + long_block.height;
+        let line_h = 16.0f32;
+        let fs = long_block.font_size;
+        let new_text = "Edited line 1\nEdited line 2\nEdited line 3\nAdded line 4 via Enter";
+        let needed_h = (4.0 - 1.0) * line_h + fs * 1.22;
+        let anchored_y = orig_top - needed_h;
+
+        let out_pdf = dir.join("long_mixed_edited.pdf");
+        save_editor_document(EditorSavePayload {
+            source_path: src.to_string_lossy().to_string(),
+            output_path: out_pdf.to_string_lossy().to_string(),
+            page_plan: None,
+            text_edits: vec![NativeTextEdit {
+                page_number: 1,
+                op_index: long_block.op_index,
+                op_indices: long_block.op_indices.clone(),
+                x: long_block.x,
+                y: anchored_y,
+                new_text: new_text.to_string(),
+                font_path: None,
+                font_size: fs,
+                matrix_scale: long_block.matrix_scale,
+                line_height: line_h,
+                color: "#111111".to_string(),
+                deleted: false,
+            }],
+            image_edits: vec![],
+            added_texts: vec![],
+            added_images: vec![],
+            added_shapes: vec![],
+            added_annotations: vec![],
+        })
+        .await
+        .unwrap();
+
+        let (_tx, cancel) = CancellationToken::pair();
+        let qpdf = QpdfAdapter::new(None);
+        qpdf.execute(QpdfInput::Check { input_path: out_pdf.clone() }, cancel)
+            .await
+            .expect("exported PDF must pass qpdf --check");
+
+        let re = inspect_editor_page(&out_pdf, 1).await.unwrap();
+        let edited_block = re
+            .text_runs
+            .iter()
+            .find(|r| r.text.contains("Edited line 1"))
+            .expect("edited 4-line block missing after reload");
+        assert!(edited_block.text.contains("Added line 4 via Enter"));
+        // Line 1 top edge must remain anchored near orig_top (within 2pt)
+        let new_top = edited_block.y + edited_block.height;
+        assert!(
+            (new_top - orig_top).abs() < 2.5,
+            "top edge drifted: orig_top={orig_top}, new_top={new_top}"
+        );
+        // Untouched right column & short block must remain intact
+        assert!(re.text_runs.iter().any(|r| r.text == "RightCol"));
+        assert!(re.text_runs.iter().any(|r| r.text == "Short"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

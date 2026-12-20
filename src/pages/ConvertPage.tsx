@@ -348,14 +348,13 @@ export default function ConvertPage({ isDragging }: ConvertPageProps) {
                   本機轉換引擎：{officeEngine?.name ?? "內建 office2pdf"}{" "}
                   {officeEngine?.version ? `v${officeEngine.version}` : ""}
                 </div>
-                <div className="file-sub" title={officeEngine?.executablePath ?? undefined}>
-                  {checkingOfficeEngine
-                    ? "正在檢查本機轉換引擎狀態..."
-                    : officeEngine?.available
-                      ? `授權：${officeEngine.license}${officeEngine.bundled ? " · 免安裝內建引擎" : ""}${officeEngine.note ? ` · ${officeEngine.note}` : ""}`
-                      : officeEngine?.note ??
-                        "目前沒有可用的本機轉換引擎。"}
-                </div>
+                {(checkingOfficeEngine || !officeEngine?.available) && (
+                  <div className="file-sub" title={officeEngine?.executablePath ?? undefined}>
+                    {checkingOfficeEngine
+                      ? "正在檢查本機轉換引擎狀態..."
+                      : officeEngine?.note ?? "目前沒有可用的本機轉換引擎。"}
+                  </div>
+                )}
               </div>
               <div className="btn-group">
                 <span

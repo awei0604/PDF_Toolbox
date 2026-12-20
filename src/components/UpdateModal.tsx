@@ -1,122 +1,123 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { useAppStore } from "../store/useAppStore";
+import { check, type Update } from "@tauri-apps/plugin-updater";
+import { relaunch } from "@tauri-apps/plugin-process";
 
-const GITHUB_LATEST_RELEASE_API =
-  "https://api.github.com/repos/awei0604/PDF_Toolbox/releases/latest";
+const RELEASES_PAGE_URL =
+  "https://github.com/awei0604/PDF_Toolbox/releases/latest";
 
-const FALLBACK_APP_VERSION = "1.0.0";
-
-interface GithubReleaseAsset {
-  name?: string;
-  browser_download_url?: string;
-}
-
-interface GithubReleaseResponse {
-  tag_name?: string;
-  body?: string;
-  zipball_url?: string;
-  html_url?: string;
-  assets?: GithubReleaseAsset[];
-}
-
-interface UpdateInfo {
-  latestVersion: string;
-  currentVersion: string;
-  body: string;
-  downloadUrl: string;
-  releaseUrl: string;
-}
-
-function parseSemver(raw: string): [number, number, number] | null {
-  const cleaned = raw.trim().replace(/^[vV]/, "").split("-")[0];
-  const parts = cleaned.split(".");
-  if (parts.length === 0) return null;
-  const major = Number.parseInt(parts[0] ?? "0", 10);
-  const minor = Number.parseInt(parts[1] ?? "0", 10);
-  const patch = Number.parseInt(parts[2] ?? "0", 10);
-  if (Number.isNaN(major) || Number.isNaN(minor) || Number.isNaN(patch)) {
-    return null;
-  }
-  return [major, minor, patch];
-}
-
-function isNewerVersion(remoteRaw: string, localRaw: string): boolean {
-  const r = parseSemver(remoteRaw);
-  const l = parseSemver(localRaw);
-  if (!r || !l) return false;
-  if (r[0] !== l[0]) return r[0] > l[0];
-  if (r[1] !== l[1]) return r[1] > l[1];
-  return r[2] > l[2];
-}
+type UpdateStatus = "idle" | "downloading" | "installing" | "error";
 
 export default function UpdateModal() {
-  const appVersion = useAppStore((s) => s.health?.appVersion ?? FALLBACK_APP_VERSION);
-  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
-  const [openError, setOpenError] = useState<string | null>(null);
+  const [update, setUpdate] = useState<Update | null>(null);
+  const [status, setStatus] = useState<UpdateStatus>("idle");
+  const [downloadedBytes, setDownloadedBytes] = useState(0);
+  const [totalBytes, setTotalBytes] = useState<number | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const updateRef = useRef<Update | null>(null);
 
   useEffect(() => {
     let cancelled = false;
 
-    async function checkLatestRelease() {
+    async function checkForUpdate() {
       try {
-        const res = await fetch(GITHUB_LATEST_RELEASE_API, {
-          headers: { Accept: "application/vnd.github+json" },
-        });
-        if (!res.ok) return;
-        const data = (await res.json()) as GithubReleaseResponse;
-        if (cancelled || !data.tag_name) return;
-
-        if (!isNewerVersion(data.tag_name, appVersion)) return;
-
-        const exeAsset = data.assets?.find(
-          (a) =>
-            a.browser_download_url &&
-            a.name &&
-            a.name.toLowerCase().endsWith(".exe"),
-        );
-        const downloadUrl =
-          exeAsset?.browser_download_url ||
-          data.zipball_url ||
-          data.html_url ||
-          "https://github.com/awei0604/PDF_Toolbox/releases/latest";
-        const releaseUrl =
-          data.html_url || "https://github.com/awei0604/PDF_Toolbox/releases/latest";
-
-        setUpdateInfo({
-          latestVersion: data.tag_name,
-          currentVersion: appVersion,
-          body: (data.body ?? "").trim(),
-          downloadUrl,
-          releaseUrl,
-        });
+        const result = await check();
+        if (cancelled) {
+          if (result) {
+            await result.close().catch(() => {});
+          }
+          return;
+        }
+        if (result) {
+          updateRef.current = result;
+          setUpdate(result);
+        }
       } catch {
-        // Silently ignore offline or network errors so startup is never disrupted.
+        // Silently ignore offline, network, or missing latest.json errors at startup.
       }
     }
 
-    void checkLatestRelease();
+    void checkForUpdate();
+
     return () => {
       cancelled = true;
+      const pending = updateRef.current;
+      updateRef.current = null;
+      if (pending) {
+        void pending.close().catch(() => {});
+      }
     };
-  }, [appVersion]);
+  }, []);
 
-  if (!updateInfo) return null;
+  if (!update) return null;
 
-  async function handleOpenUrl(url: string) {
-    setOpenError(null);
-    try {
-      await invoke("open_external_url", { url });
-    } catch (err) {
-      setOpenError(String(err));
+  const isBusy = status === "downloading" || status === "installing";
+  const progressPercent =
+    totalBytes && totalBytes > 0
+      ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100))
+      : null;
+
+  function handleDismiss() {
+    if (isBusy) return;
+    const current = updateRef.current;
+    updateRef.current = null;
+    setUpdate(null);
+    if (current) {
+      void current.close().catch(() => {});
     }
+  }
+
+  async function handleInstallUpdate() {
+    if (!update || isBusy) return;
+    setErrorMessage(null);
+    setDownloadedBytes(0);
+    setTotalBytes(null);
+    setStatus("downloading");
+
+    try {
+      await update.downloadAndInstall((event) => {
+        switch (event.event) {
+          case "Started":
+            setTotalBytes(event.data.contentLength ?? null);
+            setDownloadedBytes(0);
+            break;
+          case "Progress":
+            setDownloadedBytes((prev) => prev + event.data.chunkLength);
+            break;
+          case "Finished":
+            setStatus("installing");
+            break;
+        }
+      });
+
+      setStatus("installing");
+      await relaunch();
+    } catch (err) {
+      setStatus("error");
+      setErrorMessage(
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  async function handleOpenReleasesPage() {
+    setErrorMessage(null);
+    try {
+      await invoke("open_external_url", { url: RELEASES_PAGE_URL });
+    } catch (err) {
+      setErrorMessage(String(err));
+    }
+  }
+
+  function formatVersion(v: string): string {
+    return v.trim().replace(/^[vV]/, "");
   }
 
   return (
     <div
       className="modal-backdrop"
       role="presentation"
-      onClick={() => setUpdateInfo(null)}
+      onClick={handleDismiss}
     >
       <div
         className="modal-dialog"
@@ -130,10 +131,11 @@ export default function UpdateModal() {
           有新版本，請問要更新嗎？
         </h2>
         <p id="update-modal-desc" className="modal-body">
-          最新版本：<strong>{updateInfo.latestVersion}</strong>（目前版本：v
-          {updateInfo.currentVersion}）
+          最新版本：<strong>v{formatVersion(update.version)}</strong>
+          （目前版本：v{formatVersion(update.currentVersion)}）
         </p>
-        {updateInfo.body && (
+
+        {update.body && (
           <pre
             style={{
               maxHeight: 180,
@@ -150,33 +152,73 @@ export default function UpdateModal() {
               fontFamily: "inherit",
             }}
           >
-            {updateInfo.body}
+            {update.body.trim()}
           </pre>
         )}
-        {openError && (
+
+        {isBusy && (
+          <div style={{ marginBottom: 12 }}>
+            <p className="modal-body" style={{ marginBottom: 6 }}>
+              {status === "installing"
+                ? "正在安裝更新並重新啟動，請稍候..."
+                : progressPercent !== null
+                  ? `正在下載更新... ${progressPercent}%`
+                  : "正在下載更新..."}
+            </p>
+            <div
+              style={{
+                width: "100%",
+                height: 8,
+                background: "#e2e8f0",
+                borderRadius: 4,
+                overflow: "hidden",
+              }}
+            >
+              <div
+                style={{
+                  width:
+                    status === "installing"
+                      ? "100%"
+                      : progressPercent !== null
+                        ? `${progressPercent}%`
+                        : "40%",
+                  height: "100%",
+                  background: "#2563eb",
+                  transition: "width 0.2s ease",
+                }}
+              />
+            </div>
+          </div>
+        )}
+
+        {errorMessage && (
           <p className="modal-body" style={{ color: "#b91c1c" }}>
-            {openError}
+            更新失敗：{errorMessage}
           </p>
         )}
+
         <div className="modal-actions">
           <button
             type="button"
             className="btn btn-primary"
-            onClick={() => void handleOpenUrl(updateInfo.downloadUrl)}
+            disabled={isBusy}
+            onClick={() => void handleInstallUpdate()}
           >
-            立即下載更新
+            {isBusy ? "更新中..." : "立即更新並重啟"}
           </button>
           <button
             type="button"
             className="btn"
-            onClick={() => void handleOpenUrl(updateInfo.releaseUrl)}
+            disabled={isBusy}
+            onClick={() => void handleOpenReleasesPage()}
           >
             查看更新頁面
           </button>
           <button
             type="button"
             className="btn"
-            onClick={() => setUpdateInfo(null)}
+            disabled={isBusy}
+            onClick={handleDismiss}
           >
             稍後再說
           </button>

@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import * as pdfjsLib from "pdfjs-dist";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import CustomSelect from "../components/CustomSelect";
-import PageThumbnailCard from "../components/PageThumbnailCard";
+import PageThumbnailCard, { type ThumbnailPageEdits } from "../components/PageThumbnailCard";
 import ScrubNumberInput from "../components/ScrubNumberInput";
 import UploadDropzone from "../components/UploadDropzone";
 import { acquirePdfDocument } from "../utils/pdfDocCache";
@@ -55,6 +55,120 @@ interface EditorPageProps {
 const MIN_SIDEBAR_WIDTH = 160;
 const MAX_SIDEBAR_WIDTH = 420;
 const DEFAULT_SIDEBAR_WIDTH = 220;
+
+interface PdfjsTextItem {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  str: string;
+}
+
+interface PdfjsLineCluster {
+  x: number;
+  right: number;
+  y: number; // baseline
+  top: number;
+  bottom: number;
+  height: number;
+  text: string;
+}
+
+// Shared offscreen canvas for accurate text width measurement in PDF points.
+let sharedMeasureCtx: CanvasRenderingContext2D | null = null;
+function measureTextWidthPdf(text: string, fontSizePt: number, cssFontFamily?: string): number {
+  if (!text) return 0;
+  try {
+    if (!sharedMeasureCtx) {
+      sharedMeasureCtx = document.createElement("canvas").getContext("2d");
+    }
+    if (sharedMeasureCtx) {
+      const refSize = 100;
+      const family = cssFontFamily || '"Microsoft JhengHei", sans-serif';
+      sharedMeasureCtx.font = `${refSize}px ${family}`;
+      return (sharedMeasureCtx.measureText(text).width / refSize) * fontSizePt;
+    }
+  } catch {
+    // fallback below
+  }
+  let units = 0;
+  for (const ch of text) {
+    units += ch.charCodeAt(0) > 127 ? 1.0 : 0.56;
+  }
+  return units * fontSizePt;
+}
+
+/**
+ * Groups raw PDF.js glyph spans into tight same-baseline horizontal segments,
+ * breaking whenever the horizontal gap exceeds a word space so separate columns
+ * or table cells on the same line are NEVER merged together.
+ */
+function computePdfjsLineClusters(items: PdfjsTextItem[]): PdfjsLineCluster[] {
+  if (items.length === 0) return [];
+  const sorted = [...items].sort((a, b) => (Math.abs(b.y - a.y) > 2 ? b.y - a.y : a.x - b.x));
+  const lines: PdfjsTextItem[][] = [];
+  for (const it of sorted) {
+    const existing = lines.find((line) => {
+      const ref = line[0];
+      const tol = Math.max(2, Math.min(ref.height, it.height) * 0.35);
+      return Math.abs(ref.y - it.y) <= tol;
+    });
+    if (existing) {
+      existing.push(it);
+    } else {
+      lines.push([it]);
+    }
+  }
+  const clusters: PdfjsLineCluster[] = [];
+  for (const line of lines) {
+    line.sort((a, b) => a.x - b.x);
+    let curX = line[0].x;
+    let curRight = line[0].x + line[0].width;
+    let curY = line[0].y;
+    let curH = line[0].height;
+    let curText = line[0].str;
+    for (let i = 1; i < line.length; i += 1) {
+      const next = line[i];
+      const gap = next.x - curRight;
+      const minH = Math.min(curH, next.height);
+      const maxWordGap = Math.max(4, minH * 1.15);
+      if (gap >= -minH * 0.5 && gap <= maxWordGap) {
+        if (gap > minH * 0.22 && !curText.endsWith(" ") && !next.str.startsWith(" ")) {
+          curText += " ";
+        }
+        curText += next.str;
+        curRight = Math.max(curRight, next.x + next.width);
+        curH = Math.max(curH, next.height);
+        curY = (curY + next.y) / 2;
+      } else {
+        clusters.push({
+          x: curX,
+          right: curRight,
+          y: curY,
+          bottom: curY - curH * 0.22,
+          top: curY + curH * 0.88,
+          height: curH,
+          text: curText,
+        });
+        curX = next.x;
+        curRight = next.x + next.width;
+        curY = next.y;
+        curH = next.height;
+        curText = next.str;
+      }
+    }
+    clusters.push({
+      x: curX,
+      right: curRight,
+      y: curY,
+      bottom: curY - curH * 0.22,
+      top: curY + curH * 0.88,
+      height: curH,
+      text: curText,
+    });
+  }
+  return clusters;
+}
 
 export default function EditorPage({ isDragging }: EditorPageProps) {
   const {
@@ -121,14 +235,23 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
   } = useEditorStore();
 
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const thumbListRef = useRef<HTMLDivElement | null>(null);
   const canvasPaneRef = useRef<HTMLElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayRef = useRef<HTMLDivElement | null>(null);
+  const pendingScrollToBottomRef = useRef(false);
+  const suppressThumbClickRef = useRef(false);
 
   const [sidebarWidth, setSidebarWidth] = useState(DEFAULT_SIDEBAR_WIDTH);
   const [splitterDragging, setSplitterDragging] = useState(false);
-  const [dragFromPageIdx, setDragFromPageIdx] = useState<number | null>(null);
-  const [dragOverPageIdx, setDragOverPageIdx] = useState<number | null>(null);
+  const [pageReorderDrag, setPageReorderDrag] = useState<{
+    fromIdx: number;
+    startClientY: number;
+    active: boolean;
+    overIdx: number;
+    position: "before" | "after";
+  } | null>(null);
+  const [keepNativeImgAspect, setKeepNativeImgAspect] = useState(true);
 
   const [loadedFontFaces, setLoadedFontFaces] = useState<Record<string, string>>({});
   const fontFaceLoadingRef = useRef<Set<string>>(new Set());
@@ -152,9 +275,21 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
     orig: { top: number; right: number; bottom: number; left: number };
     cur: { top: number; right: number; bottom: number; left: number };
   } | null>(null);
-  const [pdfjsItems, setPdfjsItems] = useState<
-    Array<{ x: number; y: number; width: number; height: number }>
-  >([]);
+  const [pdfjsPageMetricsByPage, setPdfjsPageMetricsByPage] = useState<
+    Record<
+      string,
+      {
+        viewBox: [number, number, number, number];
+        items: Array<{ x: number; y: number; width: number; height: number; str: string }>;
+      }
+    >
+  >({});
+  // Decoded PNG data URLs for native PDF images (`docId::sourcePage::opIndex` -> data URL | null).
+  const [nativeImagePreviewCache, setNativeImagePreviewCache] = useState<
+    Record<string, string | null>
+  >({});
+  const nativeImageFetchingRef = useRef<Set<string>>(new Set());
+  const [, setRenderedCleanSig] = useState<string>("");
   const cleanPagePdfCacheRef = useRef<Map<string, Uint8Array>>(new Map());
   const [drawShapeState, setDrawShapeState] = useState<{
     kind: "rect" | "line" | "ellipse";
@@ -164,7 +299,7 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
     curY: number;
   } | null>(null);
   const [dragState, setDragState] = useState<{
-    kind: "addedText" | "addedImage" | "addedShape" | "addedAnnotation";
+    kind: "addedText" | "addedImage" | "addedShape" | "addedAnnotation" | "nativeImage";
     id: string;
     startClientX: number;
     startClientY: number;
@@ -182,7 +317,7 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
       | "line-start"
       | "line-end"
       | "rotate";
-    kind: "addedText" | "addedImage" | "addedShape" | "addedAnnotation";
+    kind: "addedText" | "addedImage" | "addedShape" | "addedAnnotation" | "nativeImage";
     id: string;
     startClientX: number;
     startClientY: number;
@@ -202,12 +337,84 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
 
   const currentPageEntry =
     edits.pages.find((p) => p.id === currentPageId) ?? edits.pages[currentPage - 1] ?? null;
-  const currentPageObj = currentPageEntry
-    ? pageObjects[getEditorPageCacheKey(currentPageEntry.docId, currentPageEntry.sourcePage)]
+  const currentPageDocId = currentPageEntry?.docId ?? "";
+  const currentPageSourcePath = currentPageEntry?.sourcePath ?? "";
+  const currentPageSourcePage = currentPageEntry?.sourcePage ?? 1;
+  const currentPageRotationDelta = currentPageEntry?.rotationDelta ?? 0;
+  const currentDocSizeBytes = currentPageDocId ? loadedDocs[currentPageDocId]?.sizeBytes ?? 0 : 0;
+  const activeSourcePageKey = currentPageEntry
+    ? getEditorPageCacheKey(currentPageDocId, currentPageSourcePage)
+    : "";
+  const currentPageObj = activeSourcePageKey ? pageObjects[activeSourcePageKey] : undefined;
+  const currentPageMetrics = activeSourcePageKey
+    ? pdfjsPageMetricsByPage[activeSourcePageKey]
     : undefined;
+  const pdfjsItems = currentPageMetrics?.items ?? [];
+  const pdfjsLineClusters = useMemo(
+    () => computePdfjsLineClusters(pdfjsItems),
+    [pdfjsItems],
+  );
   const activePageId = currentPageEntry?.id ?? "";
+
+  // Helper: fetch and cache a native PDF image's decoded PNG preview once.
+  function ensureNativeImagePreview(docId: string, sourcePath: string, sourcePage: number, opIndex: number) {
+    const key = `${docId}::${sourcePage}::${opIndex}`;
+    if (key in nativeImagePreviewCache || nativeImageFetchingRef.current.has(key)) return;
+    nativeImageFetchingRef.current.add(key);
+    void (async () => {
+      try {
+        const dataUrl = await invoke<string | null>("editor_extract_native_image_preview", {
+          path: sourcePath,
+          pageNumber: sourcePage,
+          opIndex,
+        });
+        setNativeImagePreviewCache((prev) => ({ ...prev, [key]: dataUrl ?? null }));
+      } catch {
+        setNativeImagePreviewCache((prev) => ({ ...prev, [key]: null }));
+      }
+    })();
+  }
+
+  // Eagerly decode PNG preview for any selected or modified native image on the active page
+  // so dragging/resizing renders at 60fps in lockstep with the selection box.
+  useEffect(() => {
+    if (!activePageId || !currentPageObj || !currentPageSourcePath) return;
+    if (selected?.kind === "nativeImage" && selected.pageId === activePageId) {
+      const img = currentPageObj.images.find((i) => i.id === selected.id);
+      if (img) {
+        ensureNativeImagePreview(currentPageDocId, currentPageSourcePath, currentPageSourcePage, img.opIndex);
+      }
+    }
+    for (const img of currentPageObj.images) {
+      const ie = edits.imageEdits[nativeEditKey(activePageId, img.id)];
+      if (ie && !ie.deleted) {
+        ensureNativeImagePreview(currentPageDocId, currentPageSourcePath, currentPageSourcePage, img.opIndex);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activePageId, currentPageDocId, currentPageSourcePath, currentPageSourcePage, currentPageObj, selected, edits.imageEdits]);
+
+  // Clear inline editing modes whenever switching pages
+  useEffect(() => {
+    setEditingNativeTextId(null);
+    setEditingTextId(null);
+    setEditingAnnotId(null);
+    setCroppingImageId(null);
+  }, [activePageId]);
+
+  // Wrapper so toolbar & keyboard delete always clear inline editing/cropping state immediately.
+  function handleDeleteSelected() {
+    setEditingNativeTextId(null);
+    setEditingTextId(null);
+    setEditingAnnotId(null);
+    setCroppingImageId(null);
+    deleteSelected();
+  }
+
   // Collect all omitted content-stream op indices on the active page so the underlying
-  // PDF.js canvas physically excludes original text/images that have been edited or deleted.
+  // PDF.js canvas physically excludes original text/images that are being edited, modified, or deleted.
+  // Modified native images that have a cached PNG overlay are also stripped ONCE here so
+  // interactive resizing/moving never calls qpdf.exe repeatedly or desyncs the image body.
   const omittedOpIndices = useMemo(() => {
     if (!activePageId) return [] as number[];
     const set = new Set<number>();
@@ -220,19 +427,110 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
         }
       }
     }
+    // Immediately strip native text ops when entering inline edit, before first keystroke.
+    if (editingNativeTextId && currentPageObj) {
+      const run = currentPageObj.textRuns.find((r) => r.id === editingNativeTextId);
+      if (run) {
+        if (run.opIndices && run.opIndices.length > 0) {
+          for (const idx of run.opIndices) set.add(idx);
+        } else {
+          set.add(run.opIndex);
+        }
+      }
+    }
     for (const ie of Object.values(edits.imageEdits)) {
-      if (ie.pageId === activePageId && ie.deleted) {
+      if (ie.pageId !== activePageId) continue;
+      if (ie.deleted) {
         set.add(ie.opIndex);
+      } else {
+        const key = `${currentPageDocId}::${currentPageSourcePage}::${ie.opIndex}`;
+        if (nativeImagePreviewCache[key]) {
+          set.add(ie.opIndex);
+        }
+      }
+    }
+    // Also strip a native image while actively dragging/resizing if its PNG overlay is ready.
+    if (
+      currentPageObj &&
+      ((dragState?.kind === "nativeImage" && dragState.id) ||
+        (transformState?.kind === "nativeImage" && transformState.id))
+    ) {
+      const activeImgId = dragState?.kind === "nativeImage" ? dragState.id : transformState!.id;
+      const img = currentPageObj.images.find((i) => i.id === activeImgId);
+      if (img) {
+        const key = `${currentPageDocId}::${currentPageSourcePage}::${img.opIndex}`;
+        if (nativeImagePreviewCache[key]) {
+          set.add(img.opIndex);
+        }
       }
     }
     return Array.from(set).sort((a, b) => a - b);
-  }, [activePageId, edits.textEdits, edits.imageEdits]);
+  }, [
+    activePageId,
+    currentPageDocId,
+    currentPageSourcePage,
+    edits.textEdits,
+    edits.imageEdits,
+    editingNativeTextId,
+    currentPageObj,
+    nativeImagePreviewCache,
+    dragState?.kind,
+    dragState?.id,
+    transformState?.kind,
+    transformState?.id,
+  ]);
   const omittedOpIndicesKey = omittedOpIndices.join(",");
+  // Fallback ONLY for modified native images whose PDF filter could not be decoded to PNG
+  // (e.g., exotic JBIG2/JPX): re-render them via qpdf/lopdf in clean identity CTM.
+  const activeImageTransforms = useMemo(() => {
+    if (!activePageId || !currentPageObj) {
+      return [] as Array<{ opIndex: number; x: number; y: number; width: number; height: number }>;
+    }
+    const list: Array<{ opIndex: number; x: number; y: number; width: number; height: number }> = [];
+    for (const img of currentPageObj.images) {
+      const ie = edits.imageEdits[nativeEditKey(activePageId, img.id)];
+      if (!ie || ie.deleted) continue;
+      const key = `${currentPageDocId}::${currentPageSourcePage}::${img.opIndex}`;
+      if (nativeImagePreviewCache[key]) continue; // Rendered directly as 60fps HTML <img> overlay!
+      if (
+        Math.abs(ie.x - img.x) > 0.05 ||
+        Math.abs(ie.y - img.y) > 0.05 ||
+        Math.abs(ie.width - img.width) > 0.05 ||
+        Math.abs(ie.height - img.height) > 0.05
+      ) {
+        list.push({
+          opIndex: img.opIndex,
+          x: Math.round(ie.x * 100) / 100,
+          y: Math.round(ie.y * 100) / 100,
+          width: Math.max(4, Math.round(ie.width * 100) / 100),
+          height: Math.max(4, Math.round(ie.height * 100) / 100),
+        });
+      }
+    }
+    return list.sort((a, b) => a.opIndex - b.opIndex);
+  }, [activePageId, currentPageDocId, currentPageSourcePage, currentPageObj, edits.imageEdits, nativeImagePreviewCache]);
+  const imageTransformsKey = activeImageTransforms
+    .map((t) => `${t.opIndex}:${t.x},${t.y},${t.width},${t.height}`)
+    .join("|");
+  const omittedOpIndicesRef = useRef(omittedOpIndices);
+  omittedOpIndicesRef.current = omittedOpIndices;
+  const activeImageTransformsRef = useRef(activeImageTransforms);
+  activeImageTransformsRef.current = activeImageTransforms;
   const effectiveRotation = currentPageEntry
     ? ((currentPageObj?.rotation ?? 0) + currentPageEntry.rotationDelta) % 360
     : 0;
-  const rawPdfWidth = currentPageObj?.width ?? 595.28;
-  const rawPdfHeight = currentPageObj?.height ?? 841.89;
+  const [viewBoxX0, viewBoxY0, viewBoxX1, viewBoxY1] = currentPageMetrics?.viewBox ?? [
+    0,
+    0,
+    currentPageObj?.width ?? 595.28,
+    currentPageObj?.height ?? 841.89,
+  ];
+  const rawPdfWidth = currentPageMetrics
+    ? Math.max(1, Math.abs(viewBoxX1 - viewBoxX0))
+    : (currentPageObj?.width ?? 595.28);
+  const rawPdfHeight = currentPageMetrics
+    ? Math.max(1, Math.abs(viewBoxY1 - viewBoxY0))
+    : (currentPageObj?.height ?? 841.89);
   const pdfWidth =
     effectiveRotation === 90 || effectiveRotation === 270 ? rawPdfHeight : rawPdfWidth;
   const pdfHeight =
@@ -342,6 +640,77 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
       window.removeEventListener("pointerup", onPointerUp);
     };
   }, [splitterDragging]);
+
+  // Pointer-based page thumbnail drag-and-drop reordering (works reliably inside Tauri WebView2)
+  useEffect(() => {
+    if (!pageReorderDrag) return;
+
+    function onPointerMove(e: PointerEvent) {
+      const listEl = thumbListRef.current;
+      if (!listEl) return;
+
+      setPageReorderDrag((prev) => {
+        if (!prev) return null;
+        const active = prev.active || Math.abs(e.clientY - prev.startClientY) > 6;
+        if (!active) return prev;
+
+        // Auto-scroll thumbnail sidebar when dragging near top or bottom edge
+        const listRect = listEl.getBoundingClientRect();
+        if (e.clientY < listRect.top + 36) {
+          listEl.scrollTop -= 12;
+        } else if (e.clientY > listRect.bottom - 36) {
+          listEl.scrollTop += 12;
+        }
+
+        const cards = Array.from(listEl.querySelectorAll<HTMLElement>("[data-thumb-index]"));
+        let overIdx = prev.fromIdx;
+        let position: "before" | "after" = "after";
+        for (const card of cards) {
+          const idxAttr = Number(card.dataset.thumbIndex);
+          if (Number.isNaN(idxAttr)) continue;
+          const r = card.getBoundingClientRect();
+          const midY = r.top + r.height / 2;
+          if (e.clientY < midY) {
+            overIdx = idxAttr;
+            position = "before";
+            break;
+          }
+          overIdx = idxAttr;
+          position = "after";
+        }
+        if (prev.active === active && prev.overIdx === overIdx && prev.position === position) {
+          return prev;
+        }
+        return { ...prev, active, overIdx, position };
+      });
+    }
+
+    function onPointerUp() {
+      const drag = pageReorderDrag!;
+      setPageReorderDrag(null);
+      if (drag.active) {
+        suppressThumbClickRef.current = true;
+        window.setTimeout(() => {
+          suppressThumbClickRef.current = false;
+        }, 0);
+        const rawTarget = drag.position === "before" ? drag.overIdx : drag.overIdx + 1;
+        const toIndex = rawTarget > drag.fromIdx ? rawTarget - 1 : rawTarget;
+        const clamped = Math.max(0, Math.min(edits.pages.length - 1, toIndex));
+        if (clamped !== drag.fromIdx) {
+          movePage(drag.fromIdx, clamped);
+        }
+      }
+    }
+
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+    };
+  }, [pageReorderDrag, edits.pages.length, movePage]);
 
   // Ctrl + Mouse Wheel zoom strictly on the PDF preview canvas pane (does not affect document contents)
   useEffect(() => {
@@ -469,19 +838,51 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
         if (prev.mode === "resize-se") {
           nw = Math.max(12, prev.origW + localDx);
           nh = Math.max(12, prev.origH + localDy);
+          if (prev.kind === "nativeImage" && keepNativeImgAspect && !e.shiftKey && prev.origH > 0) {
+            const ratio = prev.origW / prev.origH;
+            if (Math.abs(localDx) >= Math.abs(localDy) * ratio) {
+              nh = Math.max(8, nw / ratio);
+            } else {
+              nw = Math.max(8, nh * ratio);
+            }
+          }
           ny = prev.origY + (prev.origH - nh);
         } else if (prev.mode === "resize-ne") {
           nw = Math.max(12, prev.origW + localDx);
           nh = Math.max(12, prev.origH - localDy);
+          if (prev.kind === "nativeImage" && keepNativeImgAspect && !e.shiftKey && prev.origH > 0) {
+            const ratio = prev.origW / prev.origH;
+            if (Math.abs(localDx) >= Math.abs(localDy) * ratio) {
+              nh = Math.max(8, nw / ratio);
+            } else {
+              nw = Math.max(8, nh * ratio);
+            }
+          }
         } else if (prev.mode === "resize-sw") {
           nw = Math.max(12, prev.origW - localDx);
-          nx = prev.origX + (prev.origW - nw);
           nh = Math.max(12, prev.origH + localDy);
+          if (prev.kind === "nativeImage" && keepNativeImgAspect && !e.shiftKey && prev.origH > 0) {
+            const ratio = prev.origW / prev.origH;
+            if (Math.abs(localDx) >= Math.abs(localDy) * ratio) {
+              nh = Math.max(8, nw / ratio);
+            } else {
+              nw = Math.max(8, nh * ratio);
+            }
+          }
+          nx = prev.origX + (prev.origW - nw);
           ny = prev.origY + (prev.origH - nh);
         } else if (prev.mode === "resize-nw") {
           nw = Math.max(12, prev.origW - localDx);
-          nx = prev.origX + (prev.origW - nw);
           nh = Math.max(12, prev.origH - localDy);
+          if (prev.kind === "nativeImage" && keepNativeImgAspect && !e.shiftKey && prev.origH > 0) {
+            const ratio = prev.origW / prev.origH;
+            if (Math.abs(localDx) >= Math.abs(localDy) * ratio) {
+              nh = Math.max(8, nw / ratio);
+            } else {
+              nw = Math.max(8, nh * ratio);
+            }
+          }
+          nx = prev.origX + (prev.origW - nw);
         }
 
         return {
@@ -510,6 +911,16 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
         updateAddedShape(ts.id, patch);
       } else if (ts.kind === "addedAnnotation") {
         updateAddedAnnotation(ts.id, patch);
+      } else if (ts.kind === "nativeImage") {
+        const img = currentPageObj?.images.find((i) => i.id === ts.id);
+        if (img && activePageId) {
+          updateNativeImage(activePageId, img, {
+            x: ts.curX,
+            y: ts.curY,
+            width: ts.curW,
+            height: ts.curH,
+          });
+        }
       }
       setTransformState(null);
     }
@@ -524,10 +935,14 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
     transformState,
     scaleX,
     scaleY,
+    keepNativeImgAspect,
+    activePageId,
+    currentPageObj,
     updateAddedText,
     updateAddedImage,
     updateAddedShape,
     updateAddedAnnotation,
+    updateNativeImage,
   ]);
 
   function startTransform(
@@ -540,7 +955,7 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
       | "line-start"
       | "line-end"
       | "rotate",
-    kind: "addedText" | "addedImage" | "addedShape" | "addedAnnotation",
+    kind: "addedText" | "addedImage" | "addedShape" | "addedAnnotation" | "nativeImage",
     id: string,
     x: number,
     y: number,
@@ -584,7 +999,7 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
   }
 
   function renderTransformHandles(
-    kind: "addedText" | "addedImage" | "addedShape" | "addedAnnotation",
+    kind: "addedText" | "addedImage" | "addedShape" | "addedAnnotation" | "nativeImage",
     id: string,
     x: number,
     y: number,
@@ -596,11 +1011,13 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
     const neswCursor = getRotatedResizeCursor(135, rot);
     return (
       <>
-        <div
-          className="editor-handle editor-handle-rotate"
-          title="拖曳旋轉"
-          onPointerDown={(e) => startTransform(e, "rotate", kind, id, x, y, w, h, rot)}
-        />
+        {kind !== "nativeImage" && (
+          <div
+            className="editor-handle editor-handle-rotate"
+            title="拖曳旋轉"
+            onPointerDown={(e) => startTransform(e, "rotate", kind, id, x, y, w, h, rot)}
+          />
+        )}
         <div
           className="editor-handle editor-handle-nw"
           style={{ cursor: nwseCursor }}
@@ -725,6 +1142,11 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
         const it = edits.addedShapes.find((s) => s.id === ds.id);
         return { w: it?.width ?? 20, h: it?.height ?? 20 };
       }
+      if (ds.kind === "nativeImage") {
+        const img = currentPageObj?.images.find((i) => i.id === ds.id);
+        const edit = img ? edits.imageEdits[nativeEditKey(activePageId, img.id)] : undefined;
+        return { w: edit?.width ?? img?.width ?? 20, h: edit?.height ?? img?.height ?? 20 };
+      }
       const it = edits.addedAnnotations.find((a) => a.id === ds.id);
       return { w: it?.width ?? 20, h: it?.height ?? 20 };
     }
@@ -762,6 +1184,11 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
           updateAddedShape(dragState!.id, { x: clamped.x, y: clamped.y });
         } else if (dragState!.kind === "addedAnnotation") {
           updateAddedAnnotation(dragState!.id, { x: clamped.x, y: clamped.y });
+        } else if (dragState!.kind === "nativeImage") {
+          const img = currentPageObj?.images.find((i) => i.id === dragState!.id);
+          if (img && activePageId) {
+            updateNativeImage(activePageId, img, { x: clamped.x, y: clamped.y });
+          }
         }
       } else if (dragState!.kind === "addedText") {
         setEditingTextId(dragState!.id);
@@ -780,6 +1207,8 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
   }, [
     dragState,
     edits,
+    activePageId,
+    currentPageObj,
     pdfWidth,
     pdfHeight,
     scaleX,
@@ -788,12 +1217,52 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
     updateAddedImage,
     updateAddedShape,
     updateAddedAnnotation,
+    updateNativeImage,
   ]);
 
-  // Centralized keyboard shortcuts
+  // Centralized keyboard shortcuts + Up/Down arrow auto page switching at scroll boundaries
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
-      if (!useEditorStore.getState().docInfo) return;
+      const st = useEditorStore.getState();
+      if (!st.docInfo) return;
+
+      // Auto page switching on ArrowUp / ArrowDown ONLY when not editing text and no modifiers held.
+      if (
+        (e.key === "ArrowDown" || e.key === "ArrowUp") &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        !isEditableInputTarget(e.target) &&
+        !editingNativeTextId &&
+        !editingTextId &&
+        !editingAnnotId
+      ) {
+        const pane = canvasPaneRef.current;
+        if (pane) {
+          const atTop = pane.scrollTop <= 2;
+          const atBottom = pane.scrollTop + pane.clientHeight >= pane.scrollHeight - 2;
+          if (e.key === "ArrowDown" && atBottom) {
+            if (st.currentPage < st.edits.pages.length) {
+              e.preventDefault();
+              pendingScrollToBottomRef.current = false;
+              void st.setCurrentPage(st.currentPage + 1);
+              pane.scrollTop = 0;
+            }
+            return;
+          }
+          if (e.key === "ArrowUp" && atTop) {
+            if (st.currentPage > 1) {
+              e.preventDefault();
+              pendingScrollToBottomRef.current = true;
+              void st.setCurrentPage(st.currentPage - 1);
+            }
+            return;
+          }
+        }
+        return;
+      }
+
       handleEditorKeyDown(e, {
         onSelectTool: (tool) => {
           if (tool === "image") {
@@ -806,7 +1275,7 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
         onRedo: () => redo(),
         onCopy: () => copySelected(),
         onPaste: () => pasteClipboard(),
-        onDelete: () => deleteSelected(),
+        onDelete: () => handleDeleteSelected(),
         onSaveAs: () => void saveAsDialog(),
         onZoomIn: () => setZoom(useEditorStore.getState().zoom + 0.15),
         onZoomOut: () => setZoom(useEditorStore.getState().zoom - 0.15),
@@ -830,15 +1299,23 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
     saveAsDialog,
     setZoom,
     setSelected,
+    editingNativeTextId,
+    editingTextId,
+    editingAnnotId,
   ]);
 
-  // Render active PDF page via PDF.js.
-  // When any native text/image on this page is edited or deleted, fetch a clean single-page PDF
-  // with those operators physically removed so original text never ghosts beneath the new preview.
+  // Render active PDF page via PDF.js using offscreen double-buffering so the visible canvas
+  // is NEVER blanked or flashed while rendering. Depends ONLY on primitive page identifiers
+  // and stable string keys so typing inside an edit box never restarts a PDF.js render.
   useEffect(() => {
-    if (!currentPageEntry || !canvasRef.current) return;
-    const docMeta = loadedDocs[currentPageEntry.docId];
-    if (!docMeta) return;
+    if (!currentPageDocId || !currentPageSourcePath || !currentDocSizeBytes || !canvasRef.current) {
+      return;
+    }
+
+    const curOmitted = omittedOpIndicesRef.current;
+    const curTransforms = activeImageTransformsRef.current;
+    const srcPageKey = getEditorPageCacheKey(currentPageDocId, currentPageSourcePage);
+    const cleanSig = `${currentPageSourcePath}::${currentPageSourcePage}::${omittedOpIndicesKey}::${imageTransformsKey}`;
 
     let cancelled = false;
     let renderTask: { cancel: () => void; promise: Promise<void> } | null = null;
@@ -847,29 +1324,72 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
     async function render() {
       try {
         setRenderError(null);
-        let pdfDoc: PDFDocumentProxy;
-        let renderPageNum = currentPageEntry!.sourcePage;
+        const origDoc = await acquirePdfDocument(currentPageDocId, currentDocSizeBytes);
+        if (cancelled) return;
 
-        if (omittedOpIndices.length > 0) {
-          const cacheKey = `${currentPageEntry!.sourcePath}::${currentPageEntry!.sourcePage}::${omittedOpIndicesKey}`;
-          let cleanBytes = cleanPagePdfCacheRef.current.get(cacheKey);
+        // Always cache individual PDF.js glyph spans & viewBox per source page from the unmodified page
+        // so hover/selection boxes stay anchored 1:1 even on non-zero MediaBox/CropBox origins.
+        if (!pdfjsPageMetricsByPage[srcPageKey]) {
+          try {
+            const origPage = await origDoc.getPage(currentPageSourcePage);
+            const origEffRot = (origPage.rotate + currentPageRotationDelta) % 360;
+            if (origEffRot === 0 && !cancelled) {
+              const tc = await origPage.getTextContent();
+              if (!cancelled) {
+                const rawView = origPage.view;
+                const viewBox: [number, number, number, number] =
+                  Array.isArray(rawView) && rawView.length === 4
+                    ? [rawView[0], rawView[1], rawView[2], rawView[3]]
+                    : [0, 0, currentPageObj?.width ?? 595.28, currentPageObj?.height ?? 841.89];
+                const items: Array<{
+                  x: number;
+                  y: number;
+                  width: number;
+                  height: number;
+                  str: string;
+                }> = [];
+                for (const rawItem of tc.items) {
+                  if (!("str" in rawItem) || !rawItem.str.trim()) continue;
+                  const tr = rawItem.transform;
+                  const ix = tr[4];
+                  const iy = tr[5];
+                  const ih = Math.max(Math.hypot(tr[2], tr[3]), Math.abs(rawItem.height || 0), 4);
+                  const iw = Math.max(rawItem.width || 0, 1);
+                  items.push({ x: ix, y: iy, width: iw, height: ih, str: rawItem.str });
+                }
+                setPdfjsPageMetricsByPage((prev) => ({
+                  ...prev,
+                  [srcPageKey]: { viewBox, items },
+                }));
+              }
+            }
+          } catch {
+            // ignore text content extraction errors
+          }
+        }
+
+        let pdfDoc: PDFDocumentProxy = origDoc;
+        let renderPageNum = currentPageSourcePage;
+
+        if (curOmitted.length > 0 || curTransforms.length > 0) {
+          let cleanBytes = cleanPagePdfCacheRef.current.get(cleanSig);
           if (!cleanBytes) {
             const raw = await invoke<number[]>("editor_build_clean_page_pdf", {
-              path: currentPageEntry!.sourcePath,
-              pageNumber: currentPageEntry!.sourcePage,
-              omitOpIndices: omittedOpIndices,
+              path: currentPageSourcePath,
+              pageNumber: currentPageSourcePage,
+              omitOpIndices: curOmitted,
+              imageTransforms: curTransforms,
             });
             cleanBytes = new Uint8Array(raw);
-            // Bounded LRU cache (max 20 entries)
-            if (cleanPagePdfCacheRef.current.size >= 20) {
+            // Bounded LRU cache (max 24 entries)
+            if (cleanPagePdfCacheRef.current.size >= 24) {
               const oldestKey = cleanPagePdfCacheRef.current.keys().next().value;
               if (oldestKey) cleanPagePdfCacheRef.current.delete(oldestKey);
             }
-            cleanPagePdfCacheRef.current.set(cacheKey, cleanBytes);
+            cleanPagePdfCacheRef.current.set(cleanSig, cleanBytes);
           } else {
-            // Refresh LRU recency
-            cleanPagePdfCacheRef.current.delete(cacheKey);
-            cleanPagePdfCacheRef.current.set(cacheKey, cleanBytes);
+            cleanPagePdfCacheRef.current.delete(cleanSig);
+            cleanPagePdfCacheRef.current.set(cleanSig, cleanBytes);
           }
           if (cancelled) return;
           const loadingTask = pdfjsLib.getDocument({ data: cleanBytes.slice() });
@@ -881,66 +1401,56 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
           }
           pdfDoc = ownedCleanDoc;
           renderPageNum = 1;
-        } else {
-          pdfDoc = await acquirePdfDocument(currentPageEntry!.docId, docMeta.sizeBytes);
         }
 
         if (cancelled) return;
         const page = await pdfDoc.getPage(renderPageNum);
         if (cancelled) return;
 
-        const effRot = (page.rotate + currentPageEntry!.rotationDelta) % 360;
+        const effRot = (page.rotate + currentPageRotationDelta) % 360;
         const dpr = window.devicePixelRatio || 1;
         const cssViewport = page.getViewport({ scale: zoom, rotation: effRot });
         const hiDpiViewport = page.getViewport({ scale: zoom * dpr, rotation: effRot });
+        const targetW = Math.floor(hiDpiViewport.width);
+        const targetH = Math.floor(hiDpiViewport.height);
+        const cssW = Math.floor(cssViewport.width);
+        const cssH = Math.floor(cssViewport.height);
 
-        const canvas = canvasRef.current;
-        if (!canvas || cancelled) return;
-        canvas.width = Math.floor(hiDpiViewport.width);
-        canvas.height = Math.floor(hiDpiViewport.height);
-        canvas.style.width = `${Math.floor(cssViewport.width)}px`;
-        canvas.style.height = `${Math.floor(cssViewport.height)}px`;
-        setCanvasSize({
-          width: Math.floor(cssViewport.width),
-          height: Math.floor(cssViewport.height),
-        });
-
-        const ctx = canvas.getContext("2d");
-        if (!ctx) return;
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        // Render onto an offscreen canvas first to eliminate any blank-frame flash.
+        const offscreen = document.createElement("canvas");
+        offscreen.width = targetW;
+        offscreen.height = targetH;
+        const offCtx = offscreen.getContext("2d");
+        if (!offCtx) return;
 
         renderTask = page.render({
-          canvasContext: ctx,
+          canvasContext: offCtx,
           viewport: hiDpiViewport,
-          canvas,
+          canvas: offscreen,
         }) as unknown as { cancel: () => void; promise: Promise<void> };
         await renderTask.promise;
 
-        // Capture individual PDF.js glyph spans ONLY from the unmodified page so hit-boxes
-        // stay anchored strictly to each independent block and never bleed across columns.
-        if (omittedOpIndices.length === 0) {
-          try {
-            if (effRot === 0) {
-              const tc = await page.getTextContent();
-              if (!cancelled) {
-                const items: Array<{ x: number; y: number; width: number; height: number }> = [];
-                for (const rawItem of tc.items) {
-                  if (!("str" in rawItem) || !rawItem.str.trim()) continue;
-                  const tr = rawItem.transform;
-                  const ix = tr[4];
-                  const iy = tr[5];
-                  const ih = Math.max(Math.hypot(tr[2], tr[3]), Math.abs(rawItem.height || 0), 4);
-                  const iw = Math.max(rawItem.width || 0, 1);
-                  items.push({ x: ix, y: iy, width: iw, height: ih });
-                }
-                setPdfjsItems(items);
-              }
-            } else {
-              setPdfjsItems([]);
-            }
-          } catch {
-            // ignore text content extraction errors
-          }
+        const canvas = canvasRef.current;
+        if (!canvas || cancelled) return;
+        if (canvas.width !== targetW || canvas.height !== targetH) {
+          canvas.width = targetW;
+          canvas.height = targetH;
+        }
+        canvas.style.width = `${cssW}px`;
+        canvas.style.height = `${cssH}px`;
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.clearRect(0, 0, targetW, targetH);
+          ctx.drawImage(offscreen, 0, 0);
+        }
+        setCanvasSize((prev) =>
+          prev.width === cssW && prev.height === cssH ? prev : { width: cssW, height: cssH },
+        );
+
+        setRenderedCleanSig(cleanSig);
+        if (pendingScrollToBottomRef.current && canvasPaneRef.current) {
+          pendingScrollToBottomRef.current = false;
+          canvasPaneRef.current.scrollTop = canvasPaneRef.current.scrollHeight;
         }
       } catch (err) {
         if (!cancelled) {
@@ -964,12 +1474,23 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
         void ownedCleanDoc.destroy().catch(() => {});
       }
     };
-  }, [currentPageEntry, loadedDocs, zoom, omittedOpIndices, omittedOpIndicesKey]);
+    // Depend ONLY on primitive page fields & stable string keys to eliminate whole-page flashes while typing.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    currentPageDocId,
+    currentPageSourcePath,
+    currentPageSourcePage,
+    currentPageRotationDelta,
+    currentDocSizeBytes,
+    zoom,
+    omittedOpIndicesKey,
+    imageTransformsKey,
+  ]);
 
   function pdfToCssRect(x: number, y: number, w: number, h: number) {
     return {
-      left: x * scaleX,
-      top: (pdfHeight - y - h) * scaleY,
+      left: (x - viewBoxX0) * scaleX,
+      top: (pdfHeight - (y - viewBoxY0) - h) * scaleY,
       width: Math.max(8, w * scaleX),
       height: Math.max(8, h * scaleY),
     };
@@ -1065,21 +1586,31 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
   }
 
   // Selected object lookup (for top context toolbar & bottom numeric metrics bar)
-  const selectedNativeText =
+  const rawSelectedNativeText =
     selected?.kind === "nativeText" && selected.pageId === activePageId
       ? currentPageObj?.textRuns.find((r) => r.id === selected.id) ?? null
       : null;
-  const selectedNativeTextEdit = selectedNativeText
-    ? edits.textEdits[nativeEditKey(activePageId, selectedNativeText.id)] ?? null
+  const rawSelectedNativeTextEdit = rawSelectedNativeText
+    ? edits.textEdits[nativeEditKey(activePageId, rawSelectedNativeText.id)] ?? null
     : null;
+  const selectedNativeText =
+    rawSelectedNativeText && !rawSelectedNativeTextEdit?.deleted
+      ? rawSelectedNativeText
+      : null;
+  const selectedNativeTextEdit = selectedNativeText ? rawSelectedNativeTextEdit : null;
 
-  const selectedNativeImage =
+  const rawSelectedNativeImage =
     selected?.kind === "nativeImage" && selected.pageId === activePageId
       ? currentPageObj?.images.find((i) => i.id === selected.id) ?? null
       : null;
-  const selectedNativeImageEdit = selectedNativeImage
-    ? edits.imageEdits[nativeEditKey(activePageId, selectedNativeImage.id)] ?? null
+  const rawSelectedNativeImageEdit = rawSelectedNativeImage
+    ? edits.imageEdits[nativeEditKey(activePageId, rawSelectedNativeImage.id)] ?? null
     : null;
+  const selectedNativeImage =
+    rawSelectedNativeImage && !rawSelectedNativeImageEdit?.deleted
+      ? rawSelectedNativeImage
+      : null;
+  const selectedNativeImageEdit = selectedNativeImage ? rawSelectedNativeImageEdit : null;
 
   const selectedAddedText =
     selected?.kind === "addedText"
@@ -1218,7 +1749,7 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
             label={EDITOR_SHORTCUTS.delete.label}
             shortcut={EDITOR_SHORTCUTS.delete.shortcut}
             disabled={!selected}
-            onClick={() => deleteSelected()}
+            onClick={() => handleDeleteSelected()}
           >
             <IconTrash />
           </EditorTooltipButton>
@@ -1298,9 +1829,29 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
                 max={144}
                 step={0.5}
                 unit="pt"
-                onChange={(val) =>
-                  updateNativeText(activePageId, selectedNativeText, { fontSize: val })
-                }
+                onChange={(val) => {
+                  const baseRatio =
+                    selectedNativeText.lineHeight &&
+                    selectedNativeText.fontSize > 0 &&
+                    selectedNativeText.lineHeight > selectedNativeText.fontSize * 0.8
+                      ? selectedNativeText.lineHeight / selectedNativeText.fontSize
+                      : 1.25;
+                  const nextLineH = Math.round(val * baseRatio * 10) / 10;
+                  const txt = selectedNativeTextEdit
+                    ? selectedNativeTextEdit.newText
+                    : selectedNativeText.text;
+                  const lines = txt.split("\n").length;
+                  const nextH = Math.max(
+                    val * 1.2,
+                    (Math.max(1, lines) - 1) * nextLineH + val * 1.22,
+                  );
+                  const origTop = selectedNativeText.y + selectedNativeText.height;
+                  updateNativeText(activePageId, selectedNativeText, {
+                    fontSize: val,
+                    lineHeight: nextLineH,
+                    y: Math.round((origTop - nextH) * 100) / 100,
+                  });
+                }}
               />
               <input
                 type="color"
@@ -1325,7 +1876,10 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
               <EditorTooltipButton
                 label="刪除既有文字"
                 shortcut="Delete"
-                onClick={() => deleteNativeText(activePageId, selectedNativeText)}
+                onClick={() => {
+                  setEditingNativeTextId(null);
+                  deleteNativeText(activePageId, selectedNativeText);
+                }}
               >
                 <IconTrash />
               </EditorTooltipButton>
@@ -1408,7 +1962,7 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
               <EditorTooltipButton
                 label="刪除文字方塊"
                 shortcut="Delete"
-                onClick={() => deleteSelected()}
+                onClick={() => handleDeleteSelected()}
               >
                 <IconTrash />
               </EditorTooltipButton>
@@ -1455,7 +2009,7 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
               <EditorTooltipButton
                 label="刪除圖片"
                 shortcut="Delete"
-                onClick={() => deleteSelected()}
+                onClick={() => handleDeleteSelected()}
               >
                 <IconTrash />
               </EditorTooltipButton>
@@ -1519,7 +2073,7 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
               <EditorTooltipButton
                 label="刪除圖形"
                 shortcut="Delete"
-                onClick={() => deleteSelected()}
+                onClick={() => handleDeleteSelected()}
               >
                 <IconTrash />
               </EditorTooltipButton>
@@ -1570,7 +2124,7 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
               <EditorTooltipButton
                 label="刪除註解"
                 shortcut="Delete"
-                onClick={() => deleteSelected()}
+                onClick={() => handleDeleteSelected()}
               >
                 <IconTrash />
               </EditorTooltipButton>
@@ -1665,9 +2219,54 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
             </div>
           )}
 
-          <div className="editor-thumb-list">
+          <div ref={thumbListRef} className="editor-thumb-list">
             {edits.pages.map((item, idx) => {
               const meta = loadedDocs[item.docId];
+              const isDraggingSelf =
+                Boolean(pageReorderDrag?.active) && pageReorderDrag?.fromIdx === idx;
+              const insertIndicator =
+                pageReorderDrag?.active &&
+                pageReorderDrag.overIdx === idx &&
+                pageReorderDrag.fromIdx !== idx
+                  ? pageReorderDrag.position
+                  : null;
+              const itemTextEdits = Object.values(edits.textEdits).filter(
+                (t) => t.pageId === item.id,
+              );
+              const itemImageEdits = Object.values(edits.imageEdits).filter(
+                (i) => i.pageId === item.id,
+              );
+              const itemAddedTexts = edits.addedTexts.filter((t) => t.pageId === item.id);
+              const itemAddedImages = edits.addedImages.filter((i) => i.pageId === item.id);
+              const itemAddedShapes = edits.addedShapes.filter((s) => s.pageId === item.id);
+              const itemAddedAnnots = edits.addedAnnotations.filter((a) => a.pageId === item.id);
+              const itemPageEdits: ThumbnailPageEdits = {
+                sourcePath: item.sourcePath,
+                pageObj: pageObjects[getEditorPageCacheKey(item.docId, item.sourcePage)],
+                textEdits: itemTextEdits,
+                imageEdits: itemImageEdits,
+                addedTexts: itemAddedTexts,
+                addedImages: itemAddedImages,
+                addedShapes: itemAddedShapes,
+                addedAnnotations: itemAddedAnnots,
+              };
+              const hasAnyEdit =
+                itemTextEdits.length > 0 ||
+                itemImageEdits.length > 0 ||
+                itemAddedTexts.length > 0 ||
+                itemAddedImages.length > 0 ||
+                itemAddedShapes.length > 0 ||
+                itemAddedAnnots.length > 0;
+              const editRevisionKey = hasAnyEdit
+                ? JSON.stringify({
+                    t: itemTextEdits.map((t) => [t.opIndex, t.newText, t.fontSize, t.color, t.deleted]),
+                    i: itemImageEdits.map((i) => [i.opIndex, i.x, i.y, i.width, i.height, i.deleted]),
+                    at: itemAddedTexts.map((t) => [t.id, t.x, t.y, t.width, t.height, t.text, t.fontSize, t.color, t.rotation, t.align]),
+                    ai: itemAddedImages.map((i) => [i.id, i.x, i.y, i.width, i.height, i.rotation, i.cropTop, i.cropRight, i.cropBottom, i.cropLeft]),
+                    as: itemAddedShapes.map((s) => [s.id, s.x, s.y, s.width, s.height, s.rotation, s.strokeColor, s.fillColor, s.strokeWidth]),
+                    aa: itemAddedAnnots.map((a) => [a.id, a.x, a.y, a.width, a.height, a.color, a.contents]),
+                  })
+                : "";
               return (
                 <PageThumbnailCard
                   key={item.id}
@@ -1677,29 +2276,30 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
                   docSizeBytes={meta?.sizeBytes ?? 0}
                   selected={item.id === activePageId}
                   disabled={saving}
-                  isDragTarget={
-                    dragFromPageIdx !== null &&
-                    dragOverPageIdx === idx &&
-                    dragFromPageIdx !== idx
-                  }
-                  onSelect={() => void selectPageById(item.id)}
+                  isDragTarget={false}
+                  isDraggingSelf={isDraggingSelf}
+                  insertIndicator={insertIndicator}
+                  pageEdits={itemPageEdits}
+                  editRevisionKey={editRevisionKey}
+                  onSelect={() => {
+                    if (suppressThumbClickRef.current) return;
+                    void selectPageById(item.id);
+                  }}
                   onMoveLeft={() => movePage(idx, idx - 1)}
                   onMoveRight={() => movePage(idx, idx + 1)}
                   onRotateRight={() => rotatePage(idx, 90)}
                   onDuplicate={() => duplicatePage(idx)}
                   onDelete={() => deletePage(idx)}
-                  onDragStart={() => setDragFromPageIdx(idx)}
-                  onDragEnter={() => setDragOverPageIdx(idx)}
-                  onDragEnd={() => {
-                    setDragFromPageIdx(null);
-                    setDragOverPageIdx(null);
-                  }}
-                  onDrop={() => {
-                    if (dragFromPageIdx !== null && dragFromPageIdx !== idx) {
-                      movePage(dragFromPageIdx, idx);
-                    }
-                    setDragFromPageIdx(null);
-                    setDragOverPageIdx(null);
+                  onReorderPointerDown={(e) => {
+                    if (e.button !== 0 || saving) return;
+                    if ((e.target as HTMLElement).closest(".thumb-actions")) return;
+                    setPageReorderDrag({
+                      fromIdx: idx,
+                      startClientY: e.clientY,
+                      active: false,
+                      overIdx: idx,
+                      position: "after",
+                    });
                   }}
                 />
               );
@@ -1739,82 +2339,145 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
               className="editor-overlay"
               onPointerDown={handleOverlayPointerDown}
             >
-              {/* 1. Native Text Runs (shown directly on unrotated pages) */}
+              {/* 1. Native Text Runs (Word-like: single-click selects, double-click edits, deleted completely unmounted) */}
               {effectiveRotation === 0 &&
                 currentPageObj?.textRuns.map((run) => {
                   const edit = edits.textEdits[nativeEditKey(activePageId, run.id)];
-                  const isDeleted = edit?.deleted ?? false;
+                  if (edit?.deleted) return null;
+
+                  const isEditingInline = editingNativeTextId === run.id;
                   const isSelected =
+                    isEditingInline &&
                     selected?.kind === "nativeText" &&
                     selected.pageId === activePageId &&
                     selected.id === run.id;
-                  const isEditingInline = editingNativeTextId === run.id && !isDeleted;
-                  // Tightly refine block bounding box using ONLY individual PDF.js text items
-                  // that fall strictly inside this block's bounds (never bleeding into neighboring columns).
-                  let boxX = run.x;
-                  let boxY = run.y;
-                  let boxRight = run.x + run.width;
-                  let boxTop = run.y + run.height;
-                  const tolX = 4;
-                  const tolY = Math.max(3, run.fontSize * 0.35);
-                  const matched = pdfjsItems.filter((it) => {
-                    const itCx = it.x + it.width / 2;
-                    const itBaseline = it.y;
-                    const inX = it.x >= run.x - tolX && itCx <= run.x + run.width + tolX;
-                    const inY =
-                      itBaseline >= run.y - tolY && itBaseline <= run.y + run.height + tolY;
-                    return inX && inY;
+
+                  // Resolve accurate original multi-line block bounds using tight PDF.js line clusters
+                  // strictly inside this block's baseline window (never merging separate columns).
+                  let origBoxX = run.x;
+                  let origBoxY = run.y;
+                  let origBoxRight = run.x + run.width;
+                  let origBoxTop = run.y + run.height;
+                  const tolX = Math.max(3, run.fontSize * 0.4);
+                  const baseMinY = run.y - Math.max(1.5, run.fontSize * 0.12);
+                  const baseMaxY = run.y + run.height - Math.max(1, run.fontSize * 0.18);
+                  const matchedClusters = pdfjsLineClusters.filter((cl) => {
+                    if (cl.y < baseMinY || cl.y > baseMaxY) return false;
+                    const overlapsX = cl.x <= run.x + run.width + tolX && cl.right >= run.x - tolX;
+                    if (!overlapsX) return false;
+                    // Reject clusters belonging clearly to a different horizontal column on this line.
+                    const clStartDist = Math.abs(cl.x - run.x);
+                    const clInsideRun = cl.x >= run.x - tolX && cl.x <= run.x + run.width + tolX;
+                    return clStartDist <= Math.max(12, run.fontSize * 2) || clInsideRun;
                   });
-                  if (matched.length > 0) {
-                    boxX = Math.min(...matched.map((m) => m.x));
-                    boxRight = Math.max(...matched.map((m) => m.x + m.width));
-                    const minBase = Math.min(...matched.map((m) => m.y));
-                    const maxTop = Math.max(...matched.map((m) => m.y + m.height * 0.92));
-                    boxY = minBase - run.fontSize * 0.22;
-                    boxTop = maxTop;
+                  if (matchedClusters.length > 0) {
+                    origBoxX = Math.min(...matchedClusters.map((c) => c.x));
+                    origBoxRight = Math.max(...matchedClusters.map((c) => c.right));
+                    origBoxY = Math.min(...matchedClusters.map((c) => c.bottom));
+                    origBoxTop = Math.max(...matchedClusters.map((c) => c.top));
                   }
+                  const origBoxW = Math.max(8, origBoxRight - origBoxX);
+                  const origBoxH = Math.max(run.fontSize * 1.15, origBoxTop - origBoxY);
+
+                  // Dynamic top-anchored sizing so long edited text, font size changes, and Enter newlines
+                  // never clip, misalign, or shift line 1 upward.
                   const displayText = edit ? edit.newText : run.text;
-                  const isMultiLineBlock =
-                    displayText.includes("\n") || run.height > run.fontSize * 1.7;
-                  const effectiveLineH = run.lineHeight && run.lineHeight > run.fontSize * 0.8
-                    ? run.lineHeight
-                    : run.fontSize * 1.25;
-                  const pos = pdfToCssRect(
-                    boxX,
-                    boxY,
-                    Math.max(8, boxRight - boxX),
-                    Math.max(run.fontSize * 1.15, boxTop - boxY),
-                  );
+                  const effectiveFs = edit ? edit.fontSize : run.fontSize;
+                  const baseLineRatio =
+                    run.lineHeight && run.fontSize > 0 && run.lineHeight > run.fontSize * 0.8
+                      ? run.lineHeight / run.fontSize
+                      : 1.25;
+                  const editLineH = edit?.lineHeight ?? 0;
+                  const effectiveLineH: number =
+                    edit && Math.abs(edit.fontSize - run.fontSize) < 0.05 && editLineH > effectiveFs * 0.8
+                      ? editLineH
+                      : Math.round(effectiveFs * baseLineRatio * 10) / 10;
+                  const cssFontFamily = resolveCssFontFamily(edit?.fontPath);
+
+                  let boxW = origBoxW;
+                  let boxH = origBoxH;
+                  if (edit || isEditingInline) {
+                    const lines = displayText.split("\n");
+                    const maxLineW = Math.max(
+                      0,
+                      ...lines.map((ln) => measureTextWidthPdf(ln, effectiveFs, cssFontFamily)),
+                    );
+                    const availW = Math.max(40, pdfWidth - (origBoxX - viewBoxX0) - 8);
+                    boxW = Math.min(availW, Math.max(origBoxW, maxLineW + effectiveFs * 0.6));
+                    const neededH = Math.max(
+                      effectiveFs * 1.2,
+                      (Math.max(1, lines.length) - 1) * effectiveLineH + effectiveFs * 1.22,
+                    );
+                    boxH = edit ? Math.max(neededH, effectiveFs * 1.2) : Math.max(origBoxH, neededH);
+                  }
+                  const boxY = origBoxTop - boxH;
+                  const pos = pdfToCssRect(origBoxX, boxY, boxW, boxH);
+
+                  // Top-anchored patch helper so PDF export places line 1 at the EXACT same Y as preview.
+                  const computeTopAnchoredPatch = (nextText: string, nextFs: number) => {
+                    const nextLines = nextText.split("\n").length;
+                    const nextLineH = Math.round(nextFs * baseLineRatio * 10) / 10;
+                    const nextH = Math.max(
+                      nextFs * 1.2,
+                      (Math.max(1, nextLines) - 1) * nextLineH + nextFs * 1.22,
+                    );
+                    return {
+                      x: origBoxX,
+                      y: Math.round((origBoxTop - nextH) * 100) / 100,
+                      lineHeight: nextLineH,
+                    };
+                  };
+
+                  const shouldIgnoreBlur = (e: React.FocusEvent<HTMLElement>) => {
+                    const rel = e.relatedTarget as HTMLElement | null;
+                    if (!rel) return false;
+                    return Boolean(
+                      rel.closest(".editor-toolbar") ||
+                        rel.closest(".editor-context-bar") ||
+                        rel.closest(".editor-statusbar"),
+                    );
+                  };
 
                   return (
                     <div
                       key={run.id}
                       className={`editor-hit-text ${isSelected ? "selected" : ""} ${
                         isEditingInline ? "editing" : ""
-                      } ${edit && !isDeleted ? "modified" : ""} ${isDeleted ? "deleted" : ""}`}
+                      } ${edit ? "modified" : ""}`}
                       style={{
                         ...pos,
                         pointerEvents: activeTool === "select" ? "auto" : "none",
                       }}
-                      title={
-                        isDeleted
-                          ? "已標記刪除（儲存時將從 PDF 內容移除）"
-                          : isMultiLineBlock
-                            ? "雙擊編輯多行文字區塊"
-                            : "雙擊編輯文字"
-                      }
+                      title="雙擊編輯文字（Enter 換行，Ctrl+Enter 完成）"
+                      onPointerDown={(e) => {
+                        if (activeTool !== "select") return;
+                        if (isEditingInline) {
+                          e.stopPropagation();
+                        }
+                      }}
                       onClick={(e) => {
+                        if (activeTool !== "select") return;
+                        if (isEditingInline) {
+                          e.stopPropagation();
+                          return;
+                        }
+                        // Single-click does NOT select or enter edit mode on native text.
+                        // If another object was being edited, close it cleanly.
                         e.stopPropagation();
-                        setSelected({
-                          kind: "nativeText",
-                          id: run.id,
-                          pageId: activePageId,
-                          opIndex: run.opIndex,
-                        });
+                        if (editingNativeTextId || editingTextId || editingAnnotId || selected) {
+                          setEditingNativeTextId(null);
+                          setEditingTextId(null);
+                          setEditingAnnotId(null);
+                          setSelected(null);
+                        }
                       }}
                       onDoubleClick={(e) => {
-                        if (isDeleted || activeTool !== "select") return;
+                        if (activeTool !== "select") return;
                         e.stopPropagation();
+                        // Never toggle OFF on double-click; if already editing, allow native word selection.
+                        if (isEditingInline) return;
+                        setEditingTextId(null);
+                        setEditingAnnotId(null);
                         setSelected({
                           kind: "nativeText",
                           id: run.id,
@@ -1825,66 +2488,55 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
                       }}
                     >
                       {isEditingInline ? (
-                        isMultiLineBlock ? (
-                          <textarea
-                            className="editor-native-inline-textarea"
-                            autoFocus
-                            value={displayText}
-                            style={{
-                              color: edit ? edit.color : run.color,
-                              fontSize: `${Math.max(8, (edit ? edit.fontSize : run.fontSize) * scaleY)}px`,
-                              lineHeight: `${Math.max(10, effectiveLineH * scaleY)}px`,
-                              fontFamily: resolveCssFontFamily(edit?.fontPath),
-                            }}
-                            onClick={(e) => e.stopPropagation()}
-                            onPointerDown={(e) => e.stopPropagation()}
-                            onChange={(e) =>
-                              updateNativeText(activePageId, run, { newText: e.target.value })
+                        <textarea
+                          className="editor-native-inline-textarea"
+                          autoFocus
+                          value={displayText}
+                          style={{
+                            color: edit ? edit.color : run.color,
+                            fontSize: `${Math.max(8, effectiveFs * scaleY)}px`,
+                            lineHeight: `${Math.max(10, effectiveLineH * scaleY)}px`,
+                            fontFamily: cssFontFamily,
+                          }}
+                          onClick={(e) => e.stopPropagation()}
+                          onDoubleClick={(e) => e.stopPropagation()}
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onChange={(e) => {
+                            const nextText = e.target.value;
+                            const anchor = computeTopAnchoredPatch(nextText, effectiveFs);
+                            updateNativeText(activePageId, run, {
+                              newText: nextText,
+                              ...anchor,
+                            });
+                          }}
+                          onBlur={(e) => {
+                            if (shouldIgnoreBlur(e)) return;
+                            setEditingNativeTextId(null);
+                            setSelected(null);
+                          }}
+                          onKeyDown={(e) => {
+                            e.stopPropagation();
+                            if (e.nativeEvent.isComposing) return;
+                            if (
+                              e.key === "Escape" ||
+                              (e.key === "Enter" && (e.ctrlKey || e.metaKey))
+                            ) {
+                              e.preventDefault();
+                              setEditingNativeTextId(null);
+                              setSelected(null);
                             }
-                            onBlur={() => setEditingNativeTextId(null)}
-                            onKeyDown={(e) => {
-                              e.stopPropagation();
-                              if (e.key === "Escape" || (e.key === "Enter" && (e.ctrlKey || e.metaKey))) {
-                                setEditingNativeTextId(null);
-                              }
-                            }}
-                          />
-                        ) : (
-                          <input
-                            type="text"
-                            className="editor-native-inline-input"
-                            autoFocus
-                            value={displayText}
-                            style={{
-                              color: edit ? edit.color : run.color,
-                              fontSize: `${Math.max(8, (edit ? edit.fontSize : run.fontSize) * scaleY)}px`,
-                              fontFamily: resolveCssFontFamily(edit?.fontPath),
-                            }}
-                            onClick={(e) => e.stopPropagation()}
-                            onPointerDown={(e) => e.stopPropagation()}
-                            onChange={(e) =>
-                              updateNativeText(activePageId, run, { newText: e.target.value })
-                            }
-                            onBlur={() => setEditingNativeTextId(null)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Escape" || e.key === "Enter") {
-                                e.stopPropagation();
-                                setEditingNativeTextId(null);
-                              }
-                            }}
-                          />
-                        )
+                            // Plain Enter inserts a newline naturally inside <textarea> and stays in edit mode.
+                          }}
+                        />
                       ) : (
-                        edit &&
-                        !isDeleted && (
+                        edit && (
                           <span
                             className="editor-modified-preview"
                             style={{
                               color: edit.color,
-                              fontSize: `${Math.max(8, edit.fontSize * scaleY)}px`,
+                              fontSize: `${Math.max(8, effectiveFs * scaleY)}px`,
                               lineHeight: `${Math.max(10, effectiveLineH * scaleY)}px`,
-                              whiteSpace: "pre-wrap",
-                              fontFamily: resolveCssFontFamily(edit.fontPath),
+                              fontFamily: cssFontFamily,
                             }}
                           >
                             {edit.newText}
@@ -1895,42 +2547,112 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
                   );
                 })}
 
-              {/* 2. Native Image Objects */}
+              {/* 2. Native Image Objects (deleted images unmounted; modified/active images render live PNG at 60fps) */}
               {effectiveRotation === 0 &&
                 currentPageObj?.images.map((img) => {
                   const edit = edits.imageEdits[nativeEditKey(activePageId, img.id)];
-                  const isDeleted = edit?.deleted ?? false;
+                  if (edit?.deleted) return null;
+
+                  const baseX = edit ? edit.x : img.x;
+                  const baseY = edit ? edit.y : img.y;
+                  const baseW = edit ? edit.width : img.width;
+                  const baseH = edit ? edit.height : img.height;
+                  const isDraggingThis =
+                    dragState?.kind === "nativeImage" && dragState.id === img.id;
+                  const isTransforming =
+                    transformState?.kind === "nativeImage" && transformState.id === img.id;
+                  const drawX = isTransforming
+                    ? transformState.curX
+                    : isDraggingThis
+                      ? baseX + dragState.dx
+                      : baseX;
+                  const drawY = isTransforming
+                    ? transformState.curY
+                    : isDraggingThis
+                      ? baseY + dragState.dy
+                      : baseY;
+                  const drawW = isTransforming ? transformState.curW : baseW;
+                  const drawH = isTransforming ? transformState.curH : baseH;
+
                   const isSelected =
                     selected?.kind === "nativeImage" &&
                     selected.pageId === activePageId &&
                     selected.id === img.id;
-                  const pos = pdfToCssRect(
-                    edit ? edit.x : img.x,
-                    edit ? edit.y : img.y,
-                    edit ? edit.width : img.width,
-                    edit ? edit.height : img.height,
-                  );
+                  const pos = pdfToCssRect(drawX, drawY, drawW, drawH);
+                  const previewKey = `${currentPageDocId}::${currentPageSourcePage}::${img.opIndex}`;
+                  const previewUrl = nativeImagePreviewCache[previewKey] ?? null;
+                  const showHtmlImage =
+                    Boolean(previewUrl) &&
+                    (Boolean(edit) || isDraggingThis || isTransforming);
+
                   return (
                     <div
                       key={img.id}
                       className={`editor-hit-image ${isSelected ? "selected" : ""} ${
-                        isDeleted ? "deleted" : ""
+                        isDraggingThis || isTransforming ? "dragging" : ""
                       }`}
                       style={{
                         ...pos,
                         pointerEvents: activeTool === "select" ? "auto" : "none",
                       }}
-                      title={`既有圖片 (${img.pixelWidth}×${img.pixelHeight})`}
-                      onClick={(e) => {
+                      title={`既有圖片 (${img.pixelWidth}×${img.pixelHeight}) — 拖曳移動或拉動角落縮放`}
+                      onPointerDown={(e) => {
+                        if (activeTool !== "select") return;
                         e.stopPropagation();
+                        e.preventDefault();
+                        ensureNativeImagePreview(
+                          currentPageDocId,
+                          currentPageSourcePath,
+                          currentPageSourcePage,
+                          img.opIndex,
+                        );
+                        setEditingNativeTextId(null);
+                        setEditingTextId(null);
+                        setEditingAnnotId(null);
                         setSelected({
                           kind: "nativeImage",
                           id: img.id,
                           pageId: activePageId,
                           opIndex: img.opIndex,
                         });
+                        setDragState({
+                          kind: "nativeImage",
+                          id: img.id,
+                          startClientX: e.clientX,
+                          startClientY: e.clientY,
+                          origX: baseX,
+                          origY: baseY,
+                          dx: 0,
+                          dy: 0,
+                        });
                       }}
-                    />
+                    >
+                      {showHtmlImage && previewUrl && (
+                        <img
+                          src={previewUrl}
+                          alt=""
+                          draggable={false}
+                          style={{
+                            width: "100%",
+                            height: "100%",
+                            display: "block",
+                            pointerEvents: "none",
+                            userSelect: "none",
+                          }}
+                        />
+                      )}
+                      {isSelected &&
+                        activeTool === "select" &&
+                        renderTransformHandles(
+                          "nativeImage",
+                          img.id,
+                          drawX,
+                          drawY,
+                          drawW,
+                          drawH,
+                          0,
+                        )}
+                    </div>
                   );
                 })}
 
@@ -2336,11 +3058,25 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
                         onClick={(e) => e.stopPropagation()}
                         onPointerDown={(e) => e.stopPropagation()}
                         onChange={(e) => updateAddedText(tb.id, { text: e.target.value })}
-                        onBlur={() => setEditingTextId(null)}
+                        onBlur={(e) => {
+                          const rel = e.relatedTarget as HTMLElement | null;
+                          if (
+                            rel &&
+                            (rel.closest(".editor-toolbar") ||
+                              rel.closest(".editor-context-bar") ||
+                              rel.closest(".editor-statusbar"))
+                          ) {
+                            return;
+                          }
+                          setEditingTextId(null);
+                        }}
                         onKeyDown={(e) => {
-                          if (e.key === "Escape") {
-                            e.stopPropagation();
+                          e.stopPropagation();
+                          if (e.nativeEvent.isComposing) return;
+                          if (e.key === "Escape" || (e.key === "Enter" && !e.shiftKey)) {
+                            e.preventDefault();
                             setEditingTextId(null);
+                            setSelected(null);
                           }
                         }}
                       />
@@ -2639,41 +3375,71 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
           {loadingPage && <span>（正在解析頁面物件...）</span>}
 
           {/* Selected object X / Y / Width / Height / Rotation */}
-          {selectedNativeImage && (
-            <div className="editor-status-metrics">
-              <span className="editor-status-sep">|</span>
-              <ScrubNumberInput
-                label="X"
-                value={selectedNativeImageEdit ? selectedNativeImageEdit.x : selectedNativeImage.x}
-                onChange={(v) => updateNativeImage(activePageId, selectedNativeImage, { x: v })}
-              />
-              <ScrubNumberInput
-                label="Y"
-                value={selectedNativeImageEdit ? selectedNativeImageEdit.y : selectedNativeImage.y}
-                onChange={(v) => updateNativeImage(activePageId, selectedNativeImage, { y: v })}
-              />
-              <ScrubNumberInput
-                label="寬"
-                min={8}
-                value={
-                  selectedNativeImageEdit ? selectedNativeImageEdit.width : selectedNativeImage.width
-                }
-                onChange={(v) => updateNativeImage(activePageId, selectedNativeImage, { width: v })}
-              />
-              <ScrubNumberInput
-                label="高"
-                min={8}
-                value={
-                  selectedNativeImageEdit
-                    ? selectedNativeImageEdit.height
-                    : selectedNativeImage.height
-                }
-                onChange={(v) =>
-                  updateNativeImage(activePageId, selectedNativeImage, { height: v })
-                }
-              />
-            </div>
-          )}
+          {selectedNativeImage && (() => {
+            const curW = selectedNativeImageEdit
+              ? selectedNativeImageEdit.width
+              : selectedNativeImage.width;
+            const curH = selectedNativeImageEdit
+              ? selectedNativeImageEdit.height
+              : selectedNativeImage.height;
+            const origRatio =
+              selectedNativeImage.height > 0
+                ? selectedNativeImage.width / selectedNativeImage.height
+                : 1;
+            return (
+              <div className="editor-status-metrics">
+                <span className="editor-status-sep">|</span>
+                <ScrubNumberInput
+                  label="X"
+                  value={selectedNativeImageEdit ? selectedNativeImageEdit.x : selectedNativeImage.x}
+                  onChange={(v) => updateNativeImage(activePageId, selectedNativeImage, { x: v })}
+                />
+                <ScrubNumberInput
+                  label="Y"
+                  value={selectedNativeImageEdit ? selectedNativeImageEdit.y : selectedNativeImage.y}
+                  onChange={(v) => updateNativeImage(activePageId, selectedNativeImage, { y: v })}
+                />
+                <ScrubNumberInput
+                  label="寬"
+                  min={8}
+                  value={curW}
+                  onChange={(v) => {
+                    if (keepNativeImgAspect && origRatio > 0) {
+                      updateNativeImage(activePageId, selectedNativeImage, {
+                        width: v,
+                        height: Math.max(8, Math.round((v / origRatio) * 10) / 10),
+                      });
+                    } else {
+                      updateNativeImage(activePageId, selectedNativeImage, { width: v });
+                    }
+                  }}
+                />
+                <ScrubNumberInput
+                  label="高"
+                  min={8}
+                  value={curH}
+                  onChange={(v) => {
+                    if (keepNativeImgAspect && origRatio > 0) {
+                      updateNativeImage(activePageId, selectedNativeImage, {
+                        width: Math.max(8, Math.round(v * origRatio * 10) / 10),
+                        height: v,
+                      });
+                    } else {
+                      updateNativeImage(activePageId, selectedNativeImage, { height: v });
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className={`editor-aspect-btn ${keepNativeImgAspect ? "active" : ""}`}
+                  title={keepNativeImgAspect ? "目前為等比例縮放（按住 Shift 可暫時自由變形）" : "目前為自由縮放（點擊恢復等比例）"}
+                  onClick={() => setKeepNativeImgAspect((p) => !p)}
+                >
+                  {keepNativeImgAspect ? "鎖比例" : "自由"}
+                </button>
+              </div>
+            );
+          })()}
 
           {selectedAddedText && (
             <div className="editor-status-metrics">

@@ -19,3 +19,9 @@ CODE/
 *.7z
 *.log
 Thumbs.db
+*.key
+*.sig
+.env
+.env.*
+.tauri-keys/
+release-output/

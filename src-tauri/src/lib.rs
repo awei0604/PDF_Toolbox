@@ -13,6 +13,8 @@ use tasks::TaskRegistry;
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .manage(TaskRegistry::default())
         .manage(PreviewRegistry::default())
         .register_asynchronous_uri_scheme_protocol("pdfpreview", |ctx, request, responder| {
@@ -50,6 +52,7 @@ pub fn run() {
             commands::editor::editor_import_font,
             commands::editor::editor_read_font_data,
             commands::editor::editor_build_clean_page_pdf,
+            commands::editor::editor_extract_native_image_preview,
             commands::editor::editor_save_document,
             commands::office_convert::inspect_office_engine,
             commands::office_convert::inspect_office_files,

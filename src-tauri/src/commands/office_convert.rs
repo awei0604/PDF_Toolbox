@@ -1,6 +1,7 @@
 use crate::engines::libreoffice::{
     default_timeout_secs, validate_office_source_file, validate_output_dir_writable,
-    LibreOfficeAdapter, LibreOfficeConvertInput, OfficeConvertError, OfficeErrorCategory,
+    LibreOfficeAdapter, LibreOfficeConvertInput, OfficeConvertError, OfficeDocKind,
+    OfficeErrorCategory,
 };
 use crate::engines::office_rust;
 use crate::engines::qpdf::{QpdfAdapter, QpdfInput};
@@ -68,7 +69,10 @@ pub struct OfficeConvertBatchFinishedEvent {
 pub async fn inspect_office_engine() -> Result<EngineStatus, String> {
     let lo = LibreOfficeAdapter::new();
     let lo_status = lo.inspect().await;
-    Ok(office_rust::inspect_builtin_engine(Some(&lo_status)))
+    if lo_status.available {
+        return Ok(lo_status);
+    }
+    Ok(office_rust::inspect_builtin_engine(None))
 }
 
 #[tauri::command]
@@ -173,11 +177,15 @@ pub async fn start_office_to_pdf_batch(
             }
 
             let item_path = Path::new(&item.path);
-            let use_builtin = office_rust::supports_builtin_office_format(item_path);
-            let stage_msg = if use_builtin {
-                "正在使用內建 office2pdf 引擎轉換..."
+            let ext = item_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let stage_msg = if ext == "docx" || ext == "doc" {
+                "正在使用最高還原度本機引擎轉換 Word 文件..."
             } else {
-                "正在啟動本機 LibreOffice 轉換舊版格式..."
+                "正在使用本機引擎轉換簡報..."
             };
 
             let _ = app.emit(
@@ -307,34 +315,98 @@ pub(crate) async fn convert_single_office_file_verified(
         })?;
     validate_output_dir_writable(&effective_dir)?;
 
-    let (temp_root, temp_pdf) = if office_rust::supports_builtin_office_format(source_path) {
-        let (root, pdf, _warnings) = office_rust::convert_with_office2pdf(
-            source_path,
-            default_timeout_secs(),
-            cancel.clone(),
-        )
-        .await?;
-        (root, pdf)
-    } else {
-        let lo_status = lo.inspect().await;
-        if !lo_status.available {
-            return Err(OfficeConvertError::environment(
-                "此檔案為舊版二進位格式（.doc / .ppt），需要本機 LibreOffice 才能轉換。",
-                "內建引擎已免安裝支援 .docx / .pptx；如需轉換舊版格式，請安裝 LibreOffice 7.0+ 或於 Office 另存為 .docx / .pptx。",
-            ));
+    let lo_available = lo.inspect().await.available;
+    let ext = source_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    // 2-tier automatic routing prioritizing real document layout fidelity while staying zero-dependency:
+    //   .docx / .pptx: LibreOffice (primary when installed) -> built-in office2pdf (fallback)
+    //   .doc / .ppt:   LibreOffice required (legacy binary formats)
+    let (temp_root, temp_pdf) = match (doc_kind, ext.as_str()) {
+        (OfficeDocKind::Word, "docx") | (OfficeDocKind::PowerPoint, "pptx") => {
+            let mut last_err: Option<OfficeConvertError> = None;
+            let mut converted: Option<(PathBuf, PathBuf)> = None;
+
+            if lo_available {
+                match lo
+                    .convert_single(
+                        &LibreOfficeConvertInput {
+                            input_path: source_path.to_path_buf(),
+                            output_dir: effective_dir.clone(),
+                            doc_kind,
+                            timeout_secs: default_timeout_secs(),
+                        },
+                        cancel.clone(),
+                    )
+                    .await
+                {
+                    Ok(out) => converted = Some((out.temp_root_dir, out.temp_pdf_path)),
+                    Err(e) if e.category == OfficeErrorCategory::Cancelled => return Err(e),
+                    Err(e) if e.category == OfficeErrorCategory::Document => return Err(e),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            if converted.is_none() {
+                match office_rust::convert_with_office2pdf(
+                    source_path,
+                    default_timeout_secs(),
+                    cancel.clone(),
+                )
+                .await
+                {
+                    Ok((root, pdf, _warnings)) => converted = Some((root, pdf)),
+                    Err(e) if e.category == OfficeErrorCategory::Document => return Err(e),
+                    Err(e) if e.category == OfficeErrorCategory::Cancelled => return Err(e),
+                    Err(e) => return Err(last_err.unwrap_or(e)),
+                }
+            }
+            converted.unwrap()
         }
-        let conv_out = lo
-            .convert_single(
-                &LibreOfficeConvertInput {
-                    input_path: source_path.to_path_buf(),
-                    output_dir: effective_dir.clone(),
-                    doc_kind,
-                    timeout_secs: default_timeout_secs(),
-                },
-                cancel.clone(),
-            )
-            .await?;
-        (conv_out.temp_root_dir, conv_out.temp_pdf_path)
+        (OfficeDocKind::Word, _) => {
+            if lo_available {
+                let out = lo
+                    .convert_single(
+                        &LibreOfficeConvertInput {
+                            input_path: source_path.to_path_buf(),
+                            output_dir: effective_dir.clone(),
+                            doc_kind,
+                            timeout_secs: default_timeout_secs(),
+                        },
+                        cancel.clone(),
+                    )
+                    .await?;
+                (out.temp_root_dir, out.temp_pdf_path)
+            } else {
+                return Err(OfficeConvertError::environment(
+                    "舊版二進位 .doc 格式需要本機 LibreOffice 才能轉換。",
+                    "請安裝 LibreOffice 7.0+，或先於 Word 將檔案另存為 .docx。",
+                ));
+            }
+        }
+        (OfficeDocKind::PowerPoint, _) => {
+            if lo_available {
+                let out = lo
+                    .convert_single(
+                        &LibreOfficeConvertInput {
+                            input_path: source_path.to_path_buf(),
+                            output_dir: effective_dir.clone(),
+                            doc_kind,
+                            timeout_secs: default_timeout_secs(),
+                        },
+                        cancel.clone(),
+                    )
+                    .await?;
+                (out.temp_root_dir, out.temp_pdf_path)
+            } else {
+                return Err(OfficeConvertError::environment(
+                    "舊版二進位 .ppt 格式需要本機 LibreOffice 才能轉換。",
+                    "請安裝 LibreOffice 7.0+，或先將簡報另存為 .pptx。",
+                ));
+            }
+        }
     };
 
     // Output file validation: exists, non-empty, valid PDF structure, page_count >= 1

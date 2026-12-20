@@ -1,0 +1,61 @@
+name: Release PDF Toolbox
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  publish-tauri:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Download QPDF runtime
+        shell: pwsh
+        run: |
+          $url = "https://github.com/qpdf/qpdf/releases/download/v12.4.3/qpdf-12.4.3-msvc64.zip"
+          $zip = "$env:TEMP\qpdf-12.4.3-msvc64.zip"
+          New-Item -ItemType Directory -Force -Path "tools\qpdf" | Out-Null
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath "tools\qpdf" -Force
+          Remove-Item $zip -Force
+          if (-not (Test-Path "tools\qpdf\qpdf-12.4.3-msvc64\bin\qpdf.exe")) {
+            Write-Error "QPDF extraction failed: qpdf.exe not found"
+            exit 1
+          }
+
+      - name: Build and publish Tauri release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: 'PDF Toolbox ${{ github.ref_name }}'
+          releaseBody: 'PDF Toolbox ${{ github.ref_name }} 正式發佈。支援 App 內自動偵測更新與覆蓋安裝。'
+          releaseDraft: false
+          prerelease: false
+          includeUpdaterJson: true
