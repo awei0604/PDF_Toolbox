@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
+import CustomSelect from "../components/CustomSelect";
 import { useAppStore } from "../store/useAppStore";
 import { useCompressStore } from "../store/useCompressStore";
 import { useConvertStore } from "../store/useConvertStore";
+import { useEditorStore } from "../store/useEditorStore";
 import { useMergeStore } from "../store/useMergeStore";
-import { usePageManageStore } from "../store/usePageManageStore";
 import { useSecurityStore } from "../store/useSecurityStore";
 import { useSplitStore } from "../store/useSplitStore";
 import type { CompressionModeKey, TempDirStats } from "../types";
@@ -30,7 +31,7 @@ export default function SettingsPage() {
     useCompressStore((s) => s.activeBatchId !== null) ||
     useMergeStore((s) => s.activeMergeJobId !== null) ||
     useSplitStore((s) => s.activeSplitJobId !== null) ||
-    usePageManageStore((s) => s.activeJobId !== null) ||
+    useEditorStore((s) => s.saving || s.loadingDoc) ||
     useConvertStore((s) => s.isRunningLocal || s.activeRustJobId !== null) ||
     useSecurityStore((s) => s.activeJobId !== null || s.saving);
 
@@ -105,23 +106,26 @@ export default function SettingsPage() {
               <div className="setting-title">預設壓縮模式</div>
               <div className="setting-desc">啟動程式時的預設 PDF 壓縮模式。</div>
             </div>
-            <select
-              className="input-select"
-              value={defaultCompressionMode}
-              onChange={(e) => {
-                const next = e.target.value as CompressionModeKey;
-                setDefaultCompressionMode(next);
-                if (!useCompressStore.getState().activeBatchId) {
-                  useCompressStore.getState().setMode(next);
-                }
-              }}
-            >
-              <option value="structureOnly">結構最佳化</option>
-              <option value="light">輕度壓縮</option>
-              <option value="standard">標準壓縮</option>
-              <option value="strong">強力壓縮</option>
-              <option value="custom">自訂參數</option>
-            </select>
+            <div className="settings-select-wrap">
+              <CustomSelect
+                ariaLabel="預設壓縮模式"
+                value={defaultCompressionMode}
+                options={[
+                  { value: "structureOnly", label: "結構最佳化" },
+                  { value: "light", label: "輕度壓縮" },
+                  { value: "standard", label: "標準壓縮" },
+                  { value: "strong", label: "強力壓縮" },
+                  { value: "custom", label: "自訂參數" },
+                ]}
+                onChange={(val) => {
+                  const next = val as CompressionModeKey;
+                  setDefaultCompressionMode(next);
+                  if (!useCompressStore.getState().activeBatchId) {
+                    useCompressStore.getState().setMode(next);
+                  }
+                }}
+              />
+            </div>
           </div>
 
           <div className="setting-row">

@@ -3,12 +3,12 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import UnsavedChangesModal from "./components/UnsavedChangesModal";
+import UpdateModal from "./components/UpdateModal";
 import { useAppStore } from "./store/useAppStore";
 import { useCompressStore } from "./store/useCompressStore";
 import { useConvertStore } from "./store/useConvertStore";
 import { useEditorStore } from "./store/useEditorStore";
 import { useMergeStore } from "./store/useMergeStore";
-import { usePageManageStore } from "./store/usePageManageStore";
 import { useSecurityStore } from "./store/useSecurityStore";
 import { useSplitStore } from "./store/useSplitStore";
 import HomePage from "./pages/HomePage";
@@ -16,7 +16,6 @@ import EditorPage from "./pages/EditorPage";
 import CompressPage from "./pages/CompressPage";
 import MergePage from "./pages/MergePage";
 import SplitPage from "./pages/SplitPage";
-import PageManagePage from "./pages/PageManagePage";
 import ConvertPage from "./pages/ConvertPage";
 import SecurityPage from "./pages/SecurityPage";
 import SettingsPage from "./pages/SettingsPage";
@@ -26,7 +25,6 @@ import type {
   ImagesToPdfFinishedEvent,
   ImagesToPdfProgressEvent,
   MergeFinishedEvent,
-  PageComposeFinishedEvent,
   SecurityFinishedEvent,
   SplitFinishedEvent,
   SplitProgressEvent,
@@ -41,8 +39,6 @@ export default function App() {
   const activeBatchId = useCompressStore((s) => s.activeBatchId);
   const activeMergeJobId = useMergeStore((s) => s.activeMergeJobId);
   const activeSplitJobId = useSplitStore((s) => s.activeSplitJobId);
-  const activePagesJobId = usePageManageStore((s) => s.activeJobId);
-  const hasUnsavedPageEdits = usePageManageStore((s) => s.hasUnsavedChanges);
   const convertBusy = useConvertStore(
     (s) => s.isRunningLocal || s.activeRustJobId !== null,
   );
@@ -73,18 +69,6 @@ export default function App() {
     async function setupListeners() {
       trackUnlisten(
         await getCurrentWindow().onCloseRequested(async (event) => {
-          const pmState = usePageManageStore.getState();
-          if (pmState.discardModalOpen) {
-            event.preventDefault();
-            return;
-          }
-          if (pmState.hasUnsavedChanges) {
-            const shouldDiscard = await pmState.requestDiscardConfirmation();
-            if (!shouldDiscard) {
-              event.preventDefault();
-              return;
-            }
-          }
           const secState = useSecurityStore.getState();
           if (secState.discardModalOpen) {
             event.preventDefault();
@@ -148,13 +132,6 @@ export default function App() {
       if (disposed) return;
 
       trackUnlisten(
-        await listen<PageComposeFinishedEvent>("page-compose-finished", (event) =>
-          usePageManageStore.getState().handleSaveFinished(event.payload),
-        ),
-      );
-      if (disposed) return;
-
-      trackUnlisten(
         await listen<ImagesToPdfProgressEvent>("convert-images-progress", (event) =>
           useConvertStore.getState().handleImagesProgress(event.payload),
         ),
@@ -188,7 +165,19 @@ export default function App() {
             if (currentPage === "editor") {
               const edState = useEditorStore.getState();
               if (!edState.saving && !edState.loadingDoc) {
-                void edState.openPdfPath(droppedPaths[0]);
+                const imgPaths = droppedPaths.filter((p) => /\.(png|jpe?g)$/i.test(p));
+                const pdfPaths = droppedPaths.filter((p) => /\.pdf$/i.test(p));
+                if (edState.docInfo && imgPaths.length > 0) {
+                  void (async () => {
+                    for (let i = 0; i < imgPaths.length; i += 1) {
+                      await useEditorStore.getState().addImageFromPath(imgPaths[i], undefined, i * 16);
+                    }
+                  })();
+                } else if (pdfPaths.length > 0) {
+                  void edState.openPdfPath(pdfPaths[0]);
+                } else if (!edState.docInfo) {
+                  void edState.openPdfPath(droppedPaths[0]);
+                }
               }
             } else if (currentPage === "merge") {
               const mergeState = useMergeStore.getState();
@@ -199,15 +188,6 @@ export default function App() {
               const splitState = useSplitStore.getState();
               if (!splitState.activeSplitJobId) {
                 void splitState.setSplitPath(droppedPaths[0]);
-              }
-            } else if (currentPage === "pages") {
-              const pmState = usePageManageStore.getState();
-              if (!pmState.activeJobId) {
-                if (!pmState.primaryDoc) {
-                  void pmState.openPrimaryPdf(droppedPaths[0]);
-                } else {
-                  void pmState.prepareInsertPdf(droppedPaths[0]);
-                }
               }
             } else if (currentPage === "security") {
               const secState = useSecurityStore.getState();
@@ -314,18 +294,6 @@ export default function App() {
           </button>
           <button
             type="button"
-            className={`nav-item ${page === "pages" ? "active" : ""}`}
-            onClick={() => setPage("pages")}
-          >
-            <span>頁面管理</span>
-            {activePagesJobId ? (
-              <span className="nav-tag">處理中</span>
-            ) : hasUnsavedPageEdits ? (
-              <span className="nav-tag">未儲存</span>
-            ) : null}
-          </button>
-          <button
-            type="button"
             className={`nav-item ${page === "convert" ? "active" : ""}`}
             onClick={() => setPage("convert")}
           >
@@ -375,12 +343,12 @@ export default function App() {
         {page === "compress" && <CompressPage isDragging={isDragging} />}
         {page === "merge" && <MergePage isDragging={isDragging} />}
         {page === "split" && <SplitPage isDragging={isDragging} />}
-        {page === "pages" && <PageManagePage isDragging={isDragging} />}
         {page === "convert" && <ConvertPage isDragging={isDragging} />}
         {page === "security" && <SecurityPage isDragging={isDragging} />}
         {page === "settings" && <SettingsPage />}
       </main>
       <UnsavedChangesModal />
+      <UpdateModal />
     </div>
   );
 }

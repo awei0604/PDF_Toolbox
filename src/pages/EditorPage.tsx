@@ -1,39 +1,64 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import CustomSelect from "../components/CustomSelect";
+import PageThumbnailCard from "../components/PageThumbnailCard";
+import ScrubNumberInput from "../components/ScrubNumberInput";
 import UploadDropzone from "../components/UploadDropzone";
 import { acquirePdfDocument } from "../utils/pdfDocCache";
-import { EDITOR_SHORTCUTS, handleEditorKeyDown } from "../utils/editorShortcuts";
+import {
+  EDITOR_SHORTCUTS,
+  handleEditorKeyDown,
+  isEditableInputTarget,
+} from "../utils/editorShortcuts";
 import {
   EditorTooltipButton,
+  IconAlignCenter,
+  IconAlignLeft,
+  IconAlignRight,
   IconAnnotation,
   IconChevronLeft,
   IconChevronRight,
   IconCopy,
+  IconCrop,
+  IconCropReset,
   IconEllipse,
+  IconFill,
   IconFolderOpen,
+  IconFontImport,
   IconImage,
   IconLine,
+  IconPageInsert,
   IconPaste,
   IconRect,
+  IconRedo,
   IconSave,
   IconSelect,
   IconText,
   IconTrash,
   IconUndo,
-  IconRedo,
   IconZoomIn,
   IconZoomOut,
 } from "../components/EditorIcons";
-import { useEditorStore } from "../store/useEditorStore";
+import {
+  getEditorPageCacheKey,
+  nativeEditKey,
+  useEditorStore,
+  type InsertPosition,
+} from "../store/useEditorStore";
 
 interface EditorPageProps {
   isDragging: boolean;
 }
 
+const MIN_SIDEBAR_WIDTH = 160;
+const MAX_SIDEBAR_WIDTH = 420;
+const DEFAULT_SIDEBAR_WIDTH = 220;
+
 export default function EditorPage({ isDragging }: EditorPageProps) {
   const {
     docInfo,
-    previewHandle,
+    loadedDocs,
+    currentPageId,
     currentPage,
     zoom,
     activeTool,
@@ -44,6 +69,10 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
     statusMessage,
     lastSavedPath,
     pageObjects,
+    pendingInsertDoc,
+    openingInsertDoc,
+    insertRangeSpec,
+    insertPosition,
     fonts,
     edits,
     undoStack,
@@ -54,18 +83,28 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
     openPdfDialog,
     closeDocument,
     setCurrentPage,
+    selectPageById,
     setZoom,
     setActiveTool,
     setSelected,
     setError,
     importFontDialog,
+    movePage,
+    rotatePage,
+    duplicatePage,
+    deletePage,
+    prepareInsertPdfDialog,
+    cancelInsertPdf,
+    setInsertRangeSpec,
+    setInsertPosition,
+    confirmInsertPages,
     updateNativeText,
     deleteNativeText,
-    updateNativeImage,
     deleteNativeImage,
+    updateNativeImage,
     addTextBox,
     updateAddedText,
-    addImageFromDialog,
+    addImageDialogCentered,
     updateAddedImage,
     addShape,
     updateAddedShape,
@@ -79,7 +118,19 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
     saveAsDialog,
   } = useEditorStore();
 
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const canvasPaneRef = useRef<HTMLElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const overlayRef = useRef<HTMLDivElement | null>(null);
+
+  const [sidebarWidth, setSidebarWidth] = useState(DEFAULT_SIDEBAR_WIDTH);
+  const [splitterDragging, setSplitterDragging] = useState(false);
+  const [dragFromPageIdx, setDragFromPageIdx] = useState<number | null>(null);
+  const [dragOverPageIdx, setDragOverPageIdx] = useState<number | null>(null);
+
+  const [loadedFontFaces, setLoadedFontFaces] = useState<Record<string, string>>({});
+  const fontFaceLoadingRef = useRef<Set<string>>(new Set());
+
   const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>({
     width: 595,
     height: 842,
@@ -107,7 +158,6 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
     curX: number;
     curY: number;
   } | null>(null);
-  const overlayRef = useRef<HTMLDivElement | null>(null);
   const [dragState, setDragState] = useState<{
     kind: "addedText" | "addedImage" | "addedShape" | "addedAnnotation";
     id: string;
@@ -145,18 +195,144 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
     centerClientY: number;
   } | null>(null);
 
-  const currentPageObj = pageObjects[currentPage];
-  const pdfWidth = currentPageObj?.width ?? 595.28;
-  const pdfHeight = currentPageObj?.height ?? 841.89;
+  const currentPageEntry =
+    edits.pages.find((p) => p.id === currentPageId) ?? edits.pages[currentPage - 1] ?? null;
+  const currentPageObj = currentPageEntry
+    ? pageObjects[getEditorPageCacheKey(currentPageEntry.docId, currentPageEntry.sourcePage)]
+    : undefined;
+  const activePageId = currentPageEntry?.id ?? "";
+  const effectiveRotation = currentPageEntry
+    ? ((currentPageObj?.rotation ?? 0) + currentPageEntry.rotationDelta) % 360
+    : 0;
+  const rawPdfWidth = currentPageObj?.width ?? 595.28;
+  const rawPdfHeight = currentPageObj?.height ?? 841.89;
+  const pdfWidth =
+    effectiveRotation === 90 || effectiveRotation === 270 ? rawPdfHeight : rawPdfWidth;
+  const pdfHeight =
+    effectiveRotation === 90 || effectiveRotation === 270 ? rawPdfWidth : rawPdfHeight;
   const scaleX = canvasSize.width / pdfWidth;
   const scaleY = canvasSize.height / pdfHeight;
+
+  // Ensure imported fonts (and any explicitly selected font) are loaded via FontFace API for accurate canvas preview
+  function ensureFontFaceLoaded(fontPath: string | null | undefined) {
+    if (!fontPath) return;
+    if (loadedFontFaces[fontPath] || fontFaceLoadingRef.current.has(fontPath)) return;
+    const found = fonts.find((f) => f.path === fontPath);
+    if (!found) return;
+    // Load user-imported fonts or any font whose CSS name might not match Windows system font naming.
+    fontFaceLoadingRef.current.add(fontPath);
+    void (async () => {
+      try {
+        const b64 = await invoke<string>("editor_read_font_data", { path: fontPath });
+        const bin = atob(b64);
+        const buf = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i += 1) {
+          buf[i] = bin.charCodeAt(i);
+        }
+        const safeName = `pdftb-font-${found.id.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+        const face = new FontFace(safeName, buf.buffer);
+        await face.load();
+        document.fonts.add(face);
+        setLoadedFontFaces((prev) => ({ ...prev, [fontPath]: safeName }));
+      } catch {
+        // Silently fall back to CSS font-family stack if FontFace fails to parse.
+      }
+    })();
+  }
 
   function resolveCssFontFamily(fontPath: string | null | undefined): string | undefined {
     if (!fontPath) return undefined;
     const found = fonts.find((f) => f.path === fontPath);
     if (!found) return undefined;
-    return `"${found.family}", "${found.postscriptName}", sans-serif`;
+    const loadedName = loadedFontFaces[fontPath];
+    const parts: string[] = [];
+    if (loadedName) parts.push(`"${loadedName}"`);
+    if (found.family) parts.push(`"${found.family}"`);
+    if (found.familyEn && found.familyEn !== found.family) parts.push(`"${found.familyEn}"`);
+    if (found.postscriptName) parts.push(`"${found.postscriptName}"`);
+    parts.push("sans-serif");
+    return parts.join(", ");
   }
+
+  // Trigger FontFace loading for fonts used on current page
+  useEffect(() => {
+    const usedPaths = new Set<string>();
+    for (const tb of edits.addedTexts) {
+      if (tb.pageId === activePageId && tb.fontPath) usedPaths.add(tb.fontPath);
+    }
+    for (const te of Object.values(edits.textEdits)) {
+      if (te.pageId === activePageId && te.fontPath) usedPaths.add(te.fontPath);
+    }
+    for (const fp of usedPaths) {
+      const f = fonts.find((item) => item.path === fp);
+      if (f && f.source === "imported") {
+        ensureFontFaceLoaded(fp);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activePageId, edits.addedTexts, edits.textEdits, fonts]);
+
+  // Memoized font options for CustomSelect dropdowns in the top context toolbar
+  const embeddableFontOptions = useMemo(
+    () =>
+      fonts
+        .filter((f) => f.embeddingAllowed)
+        .map((f) => ({
+          value: f.path,
+          label: `${f.family}${f.source === "imported" ? " [匯入]" : ""}${
+            f.supportsCjk ? " (中日文)" : ""
+          }`,
+        })),
+    [fonts],
+  );
+
+  // Draggable splitter between left page thumbnails and center canvas
+  useEffect(() => {
+    if (!splitterDragging) return;
+
+    function onPointerMove(e: PointerEvent) {
+      const containerRect = bodyRef.current?.getBoundingClientRect();
+      if (!containerRect) return;
+      const maxAllowed = Math.min(
+        MAX_SIDEBAR_WIDTH,
+        Math.max(MIN_SIDEBAR_WIDTH, containerRect.width - 340),
+      );
+      const next = Math.max(
+        MIN_SIDEBAR_WIDTH,
+        Math.min(maxAllowed, Math.round(e.clientX - containerRect.left)),
+      );
+      setSidebarWidth(next);
+    }
+
+    function onPointerUp() {
+      setSplitterDragging(false);
+    }
+
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+    };
+  }, [splitterDragging]);
+
+  // Ctrl + Mouse Wheel zoom strictly on the PDF preview canvas pane (does not affect document contents)
+  useEffect(() => {
+    const pane = canvasPaneRef.current;
+    if (!pane || !docInfo) return;
+
+    function onWheel(e: WheelEvent) {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      if (isEditableInputTarget(e.target)) return;
+      e.preventDefault();
+      const delta = e.deltaY < 0 ? 0.1 : -0.1;
+      const current = useEditorStore.getState().zoom;
+      useEditorStore.getState().setZoom(current + delta);
+    }
+
+    pane.addEventListener("wheel", onWheel, { passive: false });
+    return () => pane.removeEventListener("wheel", onWheel);
+  }, [docInfo]);
 
   // Returns the resize cursor whose double-arrow aligns with the rotated corner-to-center diagonal
   function getRotatedResizeCursor(baseAngleDeg: number, rotDeg: number): string {
@@ -209,7 +385,7 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
     };
   }, [cropDragState, scaleX, scaleY, updateAddedImage]);
 
-  // Handle interactive corner resize (in rotated local axes), line endpoint drag, and center-fixed rotation
+  // Handle interactive corner resize, line endpoint drag, and center-fixed rotation
   useEffect(() => {
     if (!transformState) return;
 
@@ -229,7 +405,6 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
         const dyPdf = -(e.clientY - prev.startClientY) / scaleY;
 
         if (prev.mode === "line-start" || prev.mode === "line-end") {
-          // Compute world-space endpoints of the rotated line, then move the dragged endpoint
           const cx = prev.origX + prev.origW / 2;
           const cy = prev.origY + prev.origH / 2;
           const rad = (-prev.origRot * Math.PI) / 180;
@@ -253,15 +428,11 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
           };
         }
 
-        // Project pointer delta into the object's local rotated axes
         const rad = (prev.origRot * Math.PI) / 180;
         const cos = Math.cos(rad);
         const sin = Math.sin(rad);
-        // Screen delta in PDF-scale units (right = +x, down = +y)
-        const sdx = dxPdf;
-        const sdy = -dyPdf;
-        const localDx = sdx * cos + sdy * sin;
-        const localDy = -sdx * sin + sdy * cos;
+        const localDx = dxPdf * cos + -dyPdf * sin;
+        const localDy = -dxPdf * sin + -dyPdf * cos;
 
         let nx = prev.origX;
         let ny = prev.origY;
@@ -431,9 +602,9 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
     );
   }
 
-  // Handle rubber-band drawing of shapes & lines along mouse trajectory
+  // Handle rubber-band drawing of shapes & lines
   useEffect(() => {
-    if (!drawShapeState) return;
+    if (!drawShapeState || !activePageId) return;
 
     function clientToPdf(clientX: number, clientY: number) {
       const rect = overlayRef.current?.getBoundingClientRect();
@@ -456,10 +627,10 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
         const dy = pt.y - startY;
         const dist = Math.hypot(dx, dy);
         if (dist < 4) {
-          addShape(currentPage, "line", startX, startY, 100, 0);
+          addShape(activePageId, "line", startX, startY, 100, 0);
         } else {
           addShape(
-            currentPage,
+            activePageId,
             "line",
             Math.round(startX * 10) / 10,
             Math.round(startY * 10) / 10,
@@ -473,10 +644,10 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
         const w = Math.abs(pt.x - startX);
         const h = Math.abs(pt.y - startY);
         if (w < 4 && h < 4) {
-          addShape(currentPage, kind, Math.max(0, startX), Math.max(0, startY - 60), 120, 60);
+          addShape(activePageId, kind, Math.max(0, startX), Math.max(0, startY - 60), 120, 60);
         } else {
           addShape(
-            currentPage,
+            activePageId,
             kind,
             Math.round(minX * 10) / 10,
             Math.round(minY * 10) / 10,
@@ -494,9 +665,8 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerup", onPointerUp);
     };
-  }, [drawShapeState, currentPage, pdfWidth, pdfHeight, scaleX, scaleY, addShape]);
+  }, [drawShapeState, activePageId, pdfWidth, pdfHeight, scaleX, scaleY, addShape]);
 
-  // Helper to clamp an object's (x, y) strictly inside the PDF page bounds
   function clampToPage(x: number, y: number, w: number, h: number) {
     const absW = Math.abs(w);
     const absH = Math.abs(h);
@@ -598,7 +768,13 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
     function onKeyDown(e: KeyboardEvent) {
       if (!useEditorStore.getState().docInfo) return;
       handleEditorKeyDown(e, {
-        onSelectTool: (tool) => setActiveTool(tool),
+        onSelectTool: (tool) => {
+          if (tool === "image") {
+            void addImageDialogCentered();
+            return;
+          }
+          setActiveTool(tool);
+        },
         onUndo: () => undo(),
         onRedo: () => redo(),
         onCopy: () => copySelected(),
@@ -609,6 +785,7 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
         onZoomOut: () => setZoom(useEditorStore.getState().zoom - 0.15),
         onEscape: () => {
           setSelected(null);
+          setCroppingImageId(null);
           setActiveTool("select");
         },
       });
@@ -616,6 +793,7 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    addImageDialogCentered,
     setActiveTool,
     undo,
     redo,
@@ -627,23 +805,27 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
     setSelected,
   ]);
 
-  // Render current PDF page via PDF.js
+  // Render active PDF page via PDF.js (supports external inserted docs & rotationDelta)
   useEffect(() => {
-    if (!previewHandle || !canvasRef.current) return;
+    if (!currentPageEntry || !canvasRef.current) return;
+    const docMeta = loadedDocs[currentPageEntry.docId];
+    if (!docMeta) return;
+
     let cancelled = false;
     let renderTask: { cancel: () => void; promise: Promise<void> } | null = null;
 
     async function render() {
       try {
         setRenderError(null);
-        const pdfDoc = await acquirePdfDocument(previewHandle!.docId, previewHandle!.sizeBytes);
+        const pdfDoc = await acquirePdfDocument(currentPageEntry!.docId, docMeta.sizeBytes);
         if (cancelled) return;
-        const page = await pdfDoc.getPage(currentPage);
+        const page = await pdfDoc.getPage(currentPageEntry!.sourcePage);
         if (cancelled) return;
 
+        const effRot = (page.rotate + currentPageEntry!.rotationDelta) % 360;
         const dpr = window.devicePixelRatio || 1;
-        const cssViewport = page.getViewport({ scale: zoom });
-        const hiDpiViewport = page.getViewport({ scale: zoom * dpr });
+        const cssViewport = page.getViewport({ scale: zoom, rotation: effRot });
+        const hiDpiViewport = page.getViewport({ scale: zoom * dpr, rotation: effRot });
 
         const canvas = canvasRef.current;
         if (!canvas || cancelled) return;
@@ -667,26 +849,30 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
         }) as unknown as { cancel: () => void; promise: Promise<void> };
         await renderTask.promise;
 
-        // Also read exact glyph-measured line spans from PDF.js so hover blue boxes cover every character
+        // Read glyph-measured line spans from PDF.js for accurate hit-boxes on unrotated pages.
         try {
-          const tc = await page.getTextContent();
-          if (!cancelled) {
-            const grouped: Array<{ y: number; minX: number; maxX: number }> = [];
-            for (const rawItem of tc.items) {
-              if (!("str" in rawItem) || !rawItem.str.trim()) continue;
-              const tr = rawItem.transform;
-              const ix = tr[4];
-              const iy = tr[5];
-              const iw = Math.max(rawItem.width || 0, 2);
-              const existing = grouped.find((g) => Math.abs(g.y - iy) <= 5);
-              if (existing) {
-                existing.minX = Math.min(existing.minX, ix);
-                existing.maxX = Math.max(existing.maxX, ix + iw);
-              } else {
-                grouped.push({ y: iy, minX: ix, maxX: ix + iw });
+          if (effRot === 0) {
+            const tc = await page.getTextContent();
+            if (!cancelled) {
+              const grouped: Array<{ y: number; minX: number; maxX: number }> = [];
+              for (const rawItem of tc.items) {
+                if (!("str" in rawItem) || !rawItem.str.trim()) continue;
+                const tr = rawItem.transform;
+                const ix = tr[4];
+                const iy = tr[5];
+                const iw = Math.max(rawItem.width || 0, 2);
+                const existing = grouped.find((g) => Math.abs(g.y - iy) <= 5);
+                if (existing) {
+                  existing.minX = Math.min(existing.minX, ix);
+                  existing.maxX = Math.max(existing.maxX, ix + iw);
+                } else {
+                  grouped.push({ y: iy, minX: ix, maxX: ix + iw });
+                }
               }
+              setPdfjsLines(grouped);
             }
-            setPdfjsLines(grouped);
+          } else {
+            setPdfjsLines([]);
           }
         } catch {
           // ignore text content extraction errors
@@ -710,9 +896,8 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
         // ignore
       }
     };
-  }, [previewHandle, currentPage, zoom]);
+  }, [currentPageEntry, loadedDocs, zoom]);
 
-  // Coordinate conversions between PDF user space (bottom-left) and CSS overlay (top-left)
   function pdfToCssRect(x: number, y: number, w: number, h: number) {
     return {
       left: x * scaleX,
@@ -723,7 +908,7 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
   }
 
   function handleOverlayPointerDown(e: React.PointerEvent<HTMLDivElement>) {
-    if (!docInfo) return;
+    if (!docInfo || !activePageId) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const clickX = Math.max(0, Math.min(pdfWidth, (e.clientX - rect.left) / scaleX));
     const clickY = Math.max(0, Math.min(pdfHeight, pdfHeight - (e.clientY - rect.top) / scaleY));
@@ -734,6 +919,7 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
         setEditingTextId(null);
         setEditingAnnotId(null);
         setEditingNativeTextId(null);
+        setCroppingImageId(null);
       }
       return;
     }
@@ -742,13 +928,14 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
     setEditingTextId(null);
     setEditingAnnotId(null);
     setEditingNativeTextId(null);
+    setCroppingImageId(null);
 
     if (activeTool === "text") {
-      addTextBox(currentPage, Math.round(clickX * 10) / 10, Math.max(0, Math.round((clickY - 36) * 10) / 10));
-      return;
-    }
-    if (activeTool === "image") {
-      void addImageFromDialog(currentPage, Math.round(clickX * 10) / 10, Math.round(clickY * 10) / 10);
+      addTextBox(
+        activePageId,
+        Math.round(clickX * 10) / 10,
+        Math.max(0, Math.round((clickY - 36) * 10) / 10),
+      );
       return;
     }
     if (activeTool === "rect" || activeTool === "line" || activeTool === "ellipse") {
@@ -762,17 +949,17 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
       return;
     }
     if (activeTool === "annotation") {
-      addAnnotation(currentPage, Math.round(clickX * 10) / 10, Math.round(clickY * 10) / 10);
+      addAnnotation(activePageId, Math.round(clickX * 10) / 10, Math.round(clickY * 10) / 10);
     }
   }
 
-  // Filter added objects for current page
-  const pageAddedTexts = edits.addedTexts.filter((t) => t.pageNumber === currentPage);
-  const pageAddedImages = edits.addedImages.filter((i) => i.pageNumber === currentPage);
-  const pageAddedShapes = edits.addedShapes.filter((s) => s.pageNumber === currentPage);
-  const pageAddedAnnotations = edits.addedAnnotations.filter((a) => a.pageNumber === currentPage);
+  // Filter added objects for current page entry
+  const pageAddedTexts = edits.addedTexts.filter((t) => t.pageId === activePageId);
+  const pageAddedImages = edits.addedImages.filter((i) => i.pageId === activePageId);
+  const pageAddedShapes = edits.addedShapes.filter((s) => s.pageId === activePageId);
+  const pageAddedAnnotations = edits.addedAnnotations.filter((a) => a.pageId === activePageId);
 
-  // Empty state (no PDF opened) — matches UploadDropzone & header layout of all other pages
+  // Empty state (no PDF opened)
   if (!docInfo) {
     return (
       <>
@@ -780,7 +967,7 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
           <div>
             <h1 className="page-title">PDF 編輯器</h1>
             <p className="page-desc">
-              直接選取並修改 PDF 既有文字、新增文字與圖形、加入註解。
+              整合頁面縮圖管理（排序、旋轉、複製、刪除、插入）與文字、圖片、圖形、註解編輯。
             </p>
           </div>
         </header>
@@ -798,6 +985,7 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
           <section className="section">
             <UploadDropzone
               title="點擊或拖放單一 PDF 檔案至此"
+              hint="開啟後可同時管理頁面縮圖並編輯文字、透明圖片、圖形與註解"
               isDragging={isDragging}
               loading={loadingDoc}
               onSelect={() => void openPdfDialog()}
@@ -808,21 +996,21 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
     );
   }
 
-  // Selected object lookup for Properties Panel
+  // Selected object lookup (for top context toolbar & bottom numeric metrics bar)
   const selectedNativeText =
-    selected?.kind === "nativeText"
-      ? pageObjects[selected.pageNumber]?.textRuns.find((r) => r.id === selected.id) ?? null
+    selected?.kind === "nativeText" && selected.pageId === activePageId
+      ? currentPageObj?.textRuns.find((r) => r.id === selected.id) ?? null
       : null;
   const selectedNativeTextEdit = selectedNativeText
-    ? edits.textEdits[selectedNativeText.id] ?? null
+    ? edits.textEdits[nativeEditKey(activePageId, selectedNativeText.id)] ?? null
     : null;
 
   const selectedNativeImage =
-    selected?.kind === "nativeImage"
-      ? pageObjects[selected.pageNumber]?.images.find((i) => i.id === selected.id) ?? null
+    selected?.kind === "nativeImage" && selected.pageId === activePageId
+      ? currentPageObj?.images.find((i) => i.id === selected.id) ?? null
       : null;
   const selectedNativeImageEdit = selectedNativeImage
-    ? edits.imageEdits[selectedNativeImage.id] ?? null
+    ? edits.imageEdits[nativeEditKey(activePageId, selectedNativeImage.id)] ?? null
     : null;
 
   const selectedAddedText =
@@ -844,7 +1032,7 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
 
   return (
     <div className="editor-shell">
-      {/* Top Toolbar */}
+      {/* Top Primary Toolbar */}
       <div className="editor-toolbar" role="toolbar" aria-label="PDF 編輯工具列">
         <div className="editor-toolbar-group">
           <EditorTooltipButton label="開啟其他 PDF" onClick={() => void openPdfDialog()}>
@@ -881,10 +1069,9 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
             <IconText />
           </EditorTooltipButton>
           <EditorTooltipButton
-            label={EDITOR_SHORTCUTS.image.label}
+            label="新增圖片"
             shortcut={EDITOR_SHORTCUTS.image.shortcut}
-            active={activeTool === "image"}
-            onClick={() => setActiveTool("image")}
+            onClick={() => void addImageDialogCentered()}
           >
             <IconImage />
           </EditorTooltipButton>
@@ -944,7 +1131,9 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
           <EditorTooltipButton
             label={EDITOR_SHORTCUTS.copy.label}
             shortcut={EDITOR_SHORTCUTS.copy.shortcut}
-            disabled={!selected || selected.kind === "nativeText" || selected.kind === "nativeImage"}
+            disabled={
+              !selected || selected.kind === "nativeText" || selected.kind === "nativeImage"
+            }
             onClick={() => copySelected()}
           >
             <IconCopy />
@@ -973,19 +1162,29 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
           <EditorTooltipButton
             label={EDITOR_SHORTCUTS.zoomOut.label}
             shortcut={EDITOR_SHORTCUTS.zoomOut.shortcut}
-            disabled={zoom <= 0.5}
+            disabled={zoom <= 0.35}
             onClick={() => setZoom(zoom - 0.15)}
           >
             <IconZoomOut />
           </EditorTooltipButton>
-          <span className="editor-zoom-label">{Math.round(zoom * 100)}%</span>
+          <span className="editor-zoom-label" title="可按住 Ctrl 並滾動滑鼠滾輪縮放">
+            {Math.round(zoom * 100)}%
+          </span>
           <EditorTooltipButton
             label={EDITOR_SHORTCUTS.zoomIn.label}
             shortcut={EDITOR_SHORTCUTS.zoomIn.shortcut}
-            disabled={zoom >= 2.5}
+            disabled={zoom >= 3.0}
             onClick={() => setZoom(zoom + 0.15)}
           >
             <IconZoomIn />
+          </EditorTooltipButton>
+        </div>
+
+        <div className="editor-toolbar-sep" />
+
+        <div className="editor-toolbar-group">
+          <EditorTooltipButton label="匯入字型 (.ttf / .otf)" onClick={() => void importFontDialog()}>
+            <IconFontImport />
           </EditorTooltipButton>
         </div>
 
@@ -1000,6 +1199,317 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
           </button>
         </div>
       </div>
+
+      {/* Contextual Object Toolbar (replaces the removed right properties panel) */}
+      {selected && (
+        <div className="editor-context-bar" role="toolbar" aria-label="選取物件操作列">
+          {/* Native Text */}
+          {selectedNativeText && (
+            <>
+              <span className="editor-context-badge">既有文字</span>
+              <div className="editor-context-select">
+                <CustomSelect
+                  ariaLabel="字型"
+                  value={selectedNativeTextEdit?.fontPath ?? ""}
+                  options={[
+                    { value: "", label: "保留原字型（純英數）" },
+                    ...embeddableFontOptions,
+                  ]}
+                  onChange={(val) => {
+                    if (val) ensureFontFaceLoaded(val);
+                    updateNativeText(activePageId, selectedNativeText, { fontPath: val || null });
+                  }}
+                />
+              </div>
+              <ScrubNumberInput
+                label="字級"
+                value={
+                  selectedNativeTextEdit ? selectedNativeTextEdit.fontSize : selectedNativeText.fontSize
+                }
+                min={4}
+                max={144}
+                step={0.5}
+                unit="pt"
+                onChange={(val) =>
+                  updateNativeText(activePageId, selectedNativeText, { fontSize: val })
+                }
+              />
+              <input
+                type="color"
+                className="editor-context-color"
+                title="文字顏色"
+                value={selectedNativeTextEdit ? selectedNativeTextEdit.color : selectedNativeText.color}
+                onChange={(e) =>
+                  updateNativeText(activePageId, selectedNativeText, { color: e.target.value })
+                }
+              />
+              <EditorTooltipButton
+                label="編輯文字內容"
+                onClick={() => setEditingNativeTextId(selectedNativeText.id)}
+              >
+                <IconText />
+              </EditorTooltipButton>
+              {selectedNativeText.isSubsetFont && (
+                <span className="editor-context-warn" title={selectedNativeText.editabilityNote ?? ""}>
+                  子集字型：{selectedNativeText.fontName}
+                </span>
+              )}
+              <EditorTooltipButton
+                label="刪除既有文字"
+                shortcut="Delete"
+                onClick={() => deleteNativeText(activePageId, selectedNativeText)}
+              >
+                <IconTrash />
+              </EditorTooltipButton>
+            </>
+          )}
+
+          {/* Native Image */}
+          {selectedNativeImage && (
+            <>
+              <span className="editor-context-badge">既有圖片</span>
+              <span className="editor-context-meta">
+                {selectedNativeImage.xobjectName} ({selectedNativeImage.pixelWidth} ×{" "}
+                {selectedNativeImage.pixelHeight} px)
+              </span>
+              <EditorTooltipButton
+                label="刪除圖片"
+                shortcut="Delete"
+                onClick={() => deleteNativeImage(activePageId, selectedNativeImage)}
+              >
+                <IconTrash />
+              </EditorTooltipButton>
+            </>
+          )}
+
+          {/* Added Text Box */}
+          {selectedAddedText && (
+            <>
+              <span className="editor-context-badge">文字方塊</span>
+              <div className="editor-context-select">
+                <CustomSelect
+                  ariaLabel="字型"
+                  value={selectedAddedText.fontPath ?? ""}
+                  options={[
+                    { value: "", label: "標準 Helvetica（純英數）" },
+                    ...embeddableFontOptions,
+                  ]}
+                  onChange={(val) => {
+                    if (val) ensureFontFaceLoaded(val);
+                    updateAddedText(selectedAddedText.id, { fontPath: val || null });
+                  }}
+                />
+              </div>
+              <ScrubNumberInput
+                label="字級"
+                value={selectedAddedText.fontSize}
+                min={6}
+                max={144}
+                step={0.5}
+                unit="pt"
+                onChange={(val) => updateAddedText(selectedAddedText.id, { fontSize: val })}
+              />
+              <input
+                type="color"
+                className="editor-context-color"
+                title="文字顏色"
+                value={selectedAddedText.color}
+                onChange={(e) => updateAddedText(selectedAddedText.id, { color: e.target.value })}
+              />
+              <EditorTooltipButton
+                label="靠左對齊"
+                active={selectedAddedText.align === "left"}
+                onClick={() => updateAddedText(selectedAddedText.id, { align: "left" })}
+              >
+                <IconAlignLeft />
+              </EditorTooltipButton>
+              <EditorTooltipButton
+                label="置中對齊"
+                active={selectedAddedText.align === "center"}
+                onClick={() => updateAddedText(selectedAddedText.id, { align: "center" })}
+              >
+                <IconAlignCenter />
+              </EditorTooltipButton>
+              <EditorTooltipButton
+                label="靠右對齊"
+                active={selectedAddedText.align === "right"}
+                onClick={() => updateAddedText(selectedAddedText.id, { align: "right" })}
+              >
+                <IconAlignRight />
+              </EditorTooltipButton>
+              <EditorTooltipButton
+                label="刪除文字方塊"
+                shortcut="Delete"
+                onClick={() => deleteSelected()}
+              >
+                <IconTrash />
+              </EditorTooltipButton>
+            </>
+          )}
+
+          {/* Added Image */}
+          {selectedAddedImage && (
+            <>
+              <span className="editor-context-badge">圖片</span>
+              <span className="editor-context-meta" title={selectedAddedImage.previewName}>
+                {selectedAddedImage.previewName}
+              </span>
+              <EditorTooltipButton
+                label={croppingImageId === selectedAddedImage.id ? "完成裁剪" : "裁剪圖片"}
+                active={croppingImageId === selectedAddedImage.id}
+                onClick={() =>
+                  setCroppingImageId((prev) =>
+                    prev === selectedAddedImage.id ? null : selectedAddedImage.id,
+                  )
+                }
+              >
+                <IconCrop />
+              </EditorTooltipButton>
+              <EditorTooltipButton
+                label="重設裁剪"
+                disabled={
+                  selectedAddedImage.cropTop === 0 &&
+                  selectedAddedImage.cropRight === 0 &&
+                  selectedAddedImage.cropBottom === 0 &&
+                  selectedAddedImage.cropLeft === 0
+                }
+                onClick={() =>
+                  updateAddedImage(selectedAddedImage.id, {
+                    cropTop: 0,
+                    cropRight: 0,
+                    cropBottom: 0,
+                    cropLeft: 0,
+                  })
+                }
+              >
+                <IconCropReset />
+              </EditorTooltipButton>
+              <EditorTooltipButton
+                label="刪除圖片"
+                shortcut="Delete"
+                onClick={() => deleteSelected()}
+              >
+                <IconTrash />
+              </EditorTooltipButton>
+            </>
+          )}
+
+          {/* Added Shape */}
+          {selectedAddedShape && (
+            <>
+              <span className="editor-context-badge">
+                {selectedAddedShape.kind === "rect"
+                  ? "矩形"
+                  : selectedAddedShape.kind === "line"
+                    ? "直線"
+                    : "橢圓"}
+              </span>
+              <input
+                type="color"
+                className="editor-context-color"
+                title="線條顏色"
+                value={selectedAddedShape.strokeColor}
+                onChange={(e) =>
+                  updateAddedShape(selectedAddedShape.id, { strokeColor: e.target.value })
+                }
+              />
+              <ScrubNumberInput
+                label="線寬"
+                value={selectedAddedShape.strokeWidth}
+                min={0.5}
+                max={20}
+                step={0.5}
+                unit="pt"
+                onChange={(val) => updateAddedShape(selectedAddedShape.id, { strokeWidth: val })}
+              />
+              {selectedAddedShape.kind !== "line" && (
+                <>
+                  <EditorTooltipButton
+                    label={selectedAddedShape.fillColor ? "取消填滿" : "啟用填滿"}
+                    active={selectedAddedShape.fillColor !== null}
+                    onClick={() =>
+                      updateAddedShape(selectedAddedShape.id, {
+                        fillColor: selectedAddedShape.fillColor ? null : "#DBEAFE",
+                      })
+                    }
+                  >
+                    <IconFill />
+                  </EditorTooltipButton>
+                  {selectedAddedShape.fillColor && (
+                    <input
+                      type="color"
+                      className="editor-context-color"
+                      title="填滿顏色"
+                      value={selectedAddedShape.fillColor}
+                      onChange={(e) =>
+                        updateAddedShape(selectedAddedShape.id, { fillColor: e.target.value })
+                      }
+                    />
+                  )}
+                </>
+              )}
+              <EditorTooltipButton
+                label="刪除圖形"
+                shortcut="Delete"
+                onClick={() => deleteSelected()}
+              >
+                <IconTrash />
+              </EditorTooltipButton>
+            </>
+          )}
+
+          {/* Added Annotation */}
+          {selectedAddedAnnotation && (
+            <>
+              <span className="editor-context-badge">PDF 註解</span>
+              <div className="editor-context-select">
+                <CustomSelect
+                  ariaLabel="註解類型"
+                  value={selectedAddedAnnotation.kind}
+                  options={[
+                    { value: "note", label: "文字附註 (Sticky Note)" },
+                    { value: "highlight", label: "螢光標記 (Highlight)" },
+                    { value: "freetext", label: "自由文字 (FreeText)" },
+                  ]}
+                  onChange={(val) =>
+                    updateAddedAnnotation(selectedAddedAnnotation.id, {
+                      kind: val as "note" | "highlight" | "freetext",
+                      width: val === "note" ? 24 : 140,
+                      height: val === "note" ? 24 : 28,
+                    })
+                  }
+                />
+              </div>
+              <input
+                type="text"
+                className="editor-context-text-input"
+                title="作者"
+                placeholder="作者"
+                value={selectedAddedAnnotation.author}
+                onChange={(e) =>
+                  updateAddedAnnotation(selectedAddedAnnotation.id, { author: e.target.value })
+                }
+              />
+              <input
+                type="color"
+                className="editor-context-color"
+                title="註解顏色"
+                value={selectedAddedAnnotation.color}
+                onChange={(e) =>
+                  updateAddedAnnotation(selectedAddedAnnotation.id, { color: e.target.value })
+                }
+              />
+              <EditorTooltipButton
+                label="刪除註解"
+                shortcut="Delete"
+                onClick={() => deleteSelected()}
+              >
+                <IconTrash />
+              </EditorTooltipButton>
+            </>
+          )}
+        </div>
+      )}
 
       {/* Alerts */}
       {error && (
@@ -1021,27 +1531,129 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
         </div>
       )}
 
-      {/* Main 3-Column Workspace */}
-      <div className="editor-body">
-        {/* Left Page Navigation */}
-        <aside className="editor-pages-pane" aria-label="頁面導覽">
-          <div className="editor-pane-title">頁面 ({docInfo.pageCount})</div>
-          <div className="editor-page-list">
-            {Array.from({ length: docInfo.pageCount }, (_, idx) => idx + 1).map((p) => (
-              <button
-                key={p}
-                type="button"
-                className={`editor-page-btn ${p === currentPage ? "active" : ""}`}
-                onClick={() => void setCurrentPage(p)}
-              >
-                第 {p} 頁
-              </button>
-            ))}
+      {/* Main 2-Column Workspace with Draggable Splitter */}
+      <div ref={bodyRef} className="editor-body">
+        {/* Left Integrated Page Management Thumbnails */}
+        <aside
+          className="editor-pages-pane"
+          style={{ width: sidebarWidth }}
+          aria-label="頁面管理與縮圖"
+        >
+          <div className="editor-pages-header">
+            <span className="editor-pane-title">頁面 ({edits.pages.length})</span>
+            <EditorTooltipButton
+              label="從其他 PDF 插入頁面"
+              disabled={saving || openingInsertDoc}
+              onClick={() => void prepareInsertPdfDialog()}
+            >
+              <IconPageInsert size={15} />
+            </EditorTooltipButton>
+          </div>
+
+          {pendingInsertDoc && (
+            <div className="editor-insert-panel">
+              <div className="editor-insert-title" title={pendingInsertDoc.name}>
+                插入：{pendingInsertDoc.name} ({pendingInsertDoc.pageCount} 頁)
+              </div>
+              <label className="editor-insert-row">
+                <span>頁碼範圍</span>
+                <input
+                  type="text"
+                  className="input-text"
+                  value={insertRangeSpec}
+                  placeholder={`1-${pendingInsertDoc.pageCount}`}
+                  onChange={(e) => setInsertRangeSpec(e.target.value)}
+                />
+              </label>
+              <div className="editor-insert-row">
+                <span>插入位置</span>
+                <CustomSelect
+                  ariaLabel="插入位置"
+                  value={insertPosition}
+                  options={[
+                    { value: "afterSelected", label: `第 ${currentPage} 頁後` },
+                    { value: "start", label: "文件開頭" },
+                    { value: "end", label: "文件結尾" },
+                  ]}
+                  onChange={(val) => setInsertPosition(val as InsertPosition)}
+                />
+              </div>
+              <div className="editor-insert-actions">
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => void confirmInsertPages()}
+                >
+                  確認插入
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => void cancelInsertPdf()}
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="editor-thumb-list">
+            {edits.pages.map((item, idx) => {
+              const meta = loadedDocs[item.docId];
+              return (
+                <PageThumbnailCard
+                  key={item.id}
+                  item={item}
+                  index={idx}
+                  totalCount={edits.pages.length}
+                  docSizeBytes={meta?.sizeBytes ?? 0}
+                  selected={item.id === activePageId}
+                  disabled={saving}
+                  isDragTarget={
+                    dragFromPageIdx !== null &&
+                    dragOverPageIdx === idx &&
+                    dragFromPageIdx !== idx
+                  }
+                  onSelect={() => void selectPageById(item.id)}
+                  onMoveLeft={() => movePage(idx, idx - 1)}
+                  onMoveRight={() => movePage(idx, idx + 1)}
+                  onRotateRight={() => rotatePage(idx, 90)}
+                  onDuplicate={() => duplicatePage(idx)}
+                  onDelete={() => deletePage(idx)}
+                  onDragStart={() => setDragFromPageIdx(idx)}
+                  onDragEnter={() => setDragOverPageIdx(idx)}
+                  onDragEnd={() => {
+                    setDragFromPageIdx(null);
+                    setDragOverPageIdx(null);
+                  }}
+                  onDrop={() => {
+                    if (dragFromPageIdx !== null && dragFromPageIdx !== idx) {
+                      movePage(dragFromPageIdx, idx);
+                    }
+                    setDragFromPageIdx(null);
+                    setDragOverPageIdx(null);
+                  }}
+                />
+              );
+            })}
           </div>
         </aside>
 
+        {/* Draggable Horizontal Splitter */}
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="調整左側縮圖區寬度"
+          title="左右拖曳調整頁面縮圖區寬度"
+          className={`editor-splitter ${splitterDragging ? "is-dragging" : ""}`}
+          onPointerDown={(e) => {
+            e.preventDefault();
+            setSplitterDragging(true);
+          }}
+        />
+
         {/* Center Canvas Area */}
-        <section className="editor-canvas-pane" aria-label="PDF 編輯畫布">
+        <section ref={canvasPaneRef} className="editor-canvas-pane" aria-label="PDF 編輯畫布">
           {renderError && <div className="alert-banner alert-error">{renderError}</div>}
           <div
             className="editor-canvas-stage"
@@ -1059,157 +1671,168 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
               className="editor-overlay"
               onPointerDown={handleOverlayPointerDown}
             >
-              {/* 1. Native Text Runs (double-click to edit inline directly on canvas) */}
-              {currentPageObj?.textRuns.map((run) => {
-                const edit = edits.textEdits[run.id];
-                const isDeleted = edit?.deleted ?? false;
-                const isSelected = selected?.kind === "nativeText" && selected.id === run.id;
-                const isEditingInline = editingNativeTextId === run.id && !isDeleted;
-                // Expand width to match PDF.js exact glyph-measured line span if available
-                let boxX = run.x;
-                let boxW = run.width;
-                const matchedLine = pdfjsLines.find(
-                  (l) =>
-                    Math.abs(l.y - (run.y + run.fontSize * 0.22)) <= Math.max(6, run.fontSize * 0.65) &&
-                    l.maxX >= run.x - 12 &&
-                    l.minX <= run.x + run.width + 24,
-                );
-                if (matchedLine) {
-                  const left = Math.min(boxX, matchedLine.minX);
-                  const right = Math.max(boxX + boxW, matchedLine.maxX + 2);
-                  boxX = left;
-                  boxW = right - left;
-                }
-                const pos = pdfToCssRect(boxX, run.y, boxW, run.height);
+              {/* 1. Native Text Runs (shown directly on unrotated pages) */}
+              {effectiveRotation === 0 &&
+                currentPageObj?.textRuns.map((run) => {
+                  const edit = edits.textEdits[nativeEditKey(activePageId, run.id)];
+                  const isDeleted = edit?.deleted ?? false;
+                  const isSelected =
+                    selected?.kind === "nativeText" &&
+                    selected.pageId === activePageId &&
+                    selected.id === run.id;
+                  const isEditingInline = editingNativeTextId === run.id && !isDeleted;
+                  let boxX = run.x;
+                  let boxW = run.width;
+                  const matchedLine = pdfjsLines.find(
+                    (l) =>
+                      Math.abs(l.y - (run.y + run.fontSize * 0.22)) <=
+                        Math.max(6, run.fontSize * 0.65) &&
+                      l.maxX >= run.x - 12 &&
+                      l.minX <= run.x + run.width + 24,
+                  );
+                  if (matchedLine) {
+                    const left = Math.min(boxX, matchedLine.minX);
+                    const right = Math.max(boxX + boxW, matchedLine.maxX + 2);
+                    boxX = left;
+                    boxW = right - left;
+                  }
+                  const pos = pdfToCssRect(boxX, run.y, boxW, run.height);
 
-                return (
-                  <div
-                    key={run.id}
-                    className={`editor-hit-text ${isSelected ? "selected" : ""} ${
-                      isEditingInline ? "editing" : ""
-                    } ${edit && !isDeleted ? "modified" : ""} ${isDeleted ? "deleted" : ""}`}
-                    style={{
-                      ...pos,
-                      ...(isEditingInline
-                        ? {
-                            top: pos.top - 2,
-                            left: pos.left - 2,
-                            width: pos.width + 6,
-                            height: pos.height + 4,
-                          }
-                        : {}),
-                      pointerEvents: activeTool === "select" ? "auto" : "none",
-                    }}
-                    title={
-                      isDeleted
-                        ? "已標記刪除（儲存時將從 PDF 內容移除）"
-                        : "雙擊編輯文字"
-                    }
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setSelected({
-                        kind: "nativeText",
-                        id: run.id,
-                        pageNumber: run.pageNumber,
-                        opIndex: run.opIndex,
-                      });
-                    }}
-                    onDoubleClick={(e) => {
-                      if (isDeleted || activeTool !== "select") return;
-                      e.stopPropagation();
-                      setSelected({
-                        kind: "nativeText",
-                        id: run.id,
-                        pageNumber: run.pageNumber,
-                        opIndex: run.opIndex,
-                      });
-                      setEditingNativeTextId(run.id);
-                    }}
-                  >
-                    {isEditingInline ? (
-                      <input
-                        type="text"
-                        className="editor-native-inline-input"
-                        autoFocus
-                        value={edit ? edit.newText : run.text}
-                        style={{
-                          color: edit ? edit.color : run.color,
-                          fontSize: `${Math.max(8, (edit ? edit.fontSize : run.fontSize) * scaleY)}px`,
-                          fontFamily: resolveCssFontFamily(edit?.fontPath),
-                        }}
-                        onClick={(e) => e.stopPropagation()}
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onChange={(e) => updateNativeText(run, { newText: e.target.value })}
-                        onBlur={() => setEditingNativeTextId(null)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Escape" || e.key === "Enter") {
-                            e.stopPropagation();
-                            setEditingNativeTextId(null);
-                          }
-                        }}
-                      />
-                    ) : (
-                      edit &&
-                      !isDeleted && (
-                        <span
-                          className="editor-modified-preview"
+                  return (
+                    <div
+                      key={run.id}
+                      className={`editor-hit-text ${isSelected ? "selected" : ""} ${
+                        isEditingInline ? "editing" : ""
+                      } ${edit && !isDeleted ? "modified" : ""} ${isDeleted ? "deleted" : ""}`}
+                      style={{
+                        ...pos,
+                        ...(isEditingInline
+                          ? {
+                              top: pos.top - 2,
+                              left: pos.left - 2,
+                              width: pos.width + 6,
+                              height: pos.height + 4,
+                            }
+                          : {}),
+                        pointerEvents: activeTool === "select" ? "auto" : "none",
+                      }}
+                      title={
+                        isDeleted
+                          ? "已標記刪除（儲存時將從 PDF 內容移除）"
+                          : "雙擊編輯文字"
+                      }
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSelected({
+                          kind: "nativeText",
+                          id: run.id,
+                          pageId: activePageId,
+                          opIndex: run.opIndex,
+                        });
+                      }}
+                      onDoubleClick={(e) => {
+                        if (isDeleted || activeTool !== "select") return;
+                        e.stopPropagation();
+                        setSelected({
+                          kind: "nativeText",
+                          id: run.id,
+                          pageId: activePageId,
+                          opIndex: run.opIndex,
+                        });
+                        setEditingNativeTextId(run.id);
+                      }}
+                    >
+                      {isEditingInline ? (
+                        <input
+                          type="text"
+                          className="editor-native-inline-input"
+                          autoFocus
+                          value={edit ? edit.newText : run.text}
                           style={{
-                            color: edit.color,
-                            fontSize: `${Math.max(8, edit.fontSize * scaleY)}px`,
-                            fontFamily: resolveCssFontFamily(edit.fontPath),
+                            color: edit ? edit.color : run.color,
+                            fontSize: `${Math.max(8, (edit ? edit.fontSize : run.fontSize) * scaleY)}px`,
+                            fontFamily: resolveCssFontFamily(edit?.fontPath),
                           }}
-                        >
-                          {edit.newText}
-                        </span>
-                      )
-                    )}
-                  </div>
-                );
-              })}
+                          onClick={(e) => e.stopPropagation()}
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onChange={(e) =>
+                            updateNativeText(activePageId, run, { newText: e.target.value })
+                          }
+                          onBlur={() => setEditingNativeTextId(null)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape" || e.key === "Enter") {
+                              e.stopPropagation();
+                              setEditingNativeTextId(null);
+                            }
+                          }}
+                        />
+                      ) : (
+                        edit &&
+                        !isDeleted && (
+                          <span
+                            className="editor-modified-preview"
+                            style={{
+                              color: edit.color,
+                              fontSize: `${Math.max(8, edit.fontSize * scaleY)}px`,
+                              fontFamily: resolveCssFontFamily(edit.fontPath),
+                            }}
+                          >
+                            {edit.newText}
+                          </span>
+                        )
+                      )}
+                    </div>
+                  );
+                })}
 
               {/* 2. Native Image Objects */}
-              {currentPageObj?.images.map((img) => {
-                const edit = edits.imageEdits[img.id];
-                const isDeleted = edit?.deleted ?? false;
-                const isSelected = selected?.kind === "nativeImage" && selected.id === img.id;
-                const pos = pdfToCssRect(
-                  edit ? edit.x : img.x,
-                  edit ? edit.y : img.y,
-                  edit ? edit.width : img.width,
-                  edit ? edit.height : img.height,
-                );
-                return (
-                  <div
-                    key={img.id}
-                    className={`editor-hit-image ${isSelected ? "selected" : ""} ${
-                      isDeleted ? "deleted" : ""
-                    }`}
-                    style={{
-                      ...pos,
-                      pointerEvents: activeTool === "select" ? "auto" : "none",
-                    }}
-                    title={`既有圖片 (${img.pixelWidth}×${img.pixelHeight})`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setSelected({
-                        kind: "nativeImage",
-                        id: img.id,
-                        pageNumber: img.pageNumber,
-                        opIndex: img.opIndex,
-                      });
-                    }}
-                  />
-                );
-              })}
+              {effectiveRotation === 0 &&
+                currentPageObj?.images.map((img) => {
+                  const edit = edits.imageEdits[nativeEditKey(activePageId, img.id)];
+                  const isDeleted = edit?.deleted ?? false;
+                  const isSelected =
+                    selected?.kind === "nativeImage" &&
+                    selected.pageId === activePageId &&
+                    selected.id === img.id;
+                  const pos = pdfToCssRect(
+                    edit ? edit.x : img.x,
+                    edit ? edit.y : img.y,
+                    edit ? edit.width : img.width,
+                    edit ? edit.height : img.height,
+                  );
+                  return (
+                    <div
+                      key={img.id}
+                      className={`editor-hit-image ${isSelected ? "selected" : ""} ${
+                        isDeleted ? "deleted" : ""
+                      }`}
+                      style={{
+                        ...pos,
+                        pointerEvents: activeTool === "select" ? "auto" : "none",
+                      }}
+                      title={`既有圖片 (${img.pixelWidth}×${img.pixelHeight})`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSelected({
+                          kind: "nativeImage",
+                          id: img.id,
+                          pageId: activePageId,
+                          opIndex: img.opIndex,
+                        });
+                      }}
+                    />
+                  );
+                })}
 
-              {/* 3. Added Shapes (SVG layer — draggable + live rubber-band preview) */}
+              {/* 3. Added Shapes */}
               <svg
                 className="editor-shapes-svg"
                 width={canvasSize.width}
                 height={canvasSize.height}
               >
                 {pageAddedShapes.map((sh) => {
-                  const isDraggingThis = dragState?.kind === "addedShape" && dragState.id === sh.id;
+                  const isDraggingThis =
+                    dragState?.kind === "addedShape" && dragState.id === sh.id;
                   const isTransforming =
                     transformState?.kind === "addedShape" && transformState.id === sh.id;
                   const drawX = isTransforming
@@ -1250,7 +1873,9 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
                     fill: sh.fillColor ?? "none",
                     style: {
                       cursor: activeTool === "select" ? "move" : "crosshair",
-                      pointerEvents: (activeTool === "select" ? "all" : "none") as React.CSSProperties["pointerEvents"],
+                      pointerEvents: (activeTool === "select"
+                        ? "all"
+                        : "none") as React.CSSProperties["pointerEvents"],
                     },
                     onPointerDown: onShapePointerDown,
                   };
@@ -1267,7 +1892,6 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
                         key={sh.id}
                         transform={drawRot ? `rotate(${drawRot} ${cx} ${cy})` : undefined}
                       >
-                        {/* Invisible wider hit target for easy dragging of thin lines */}
                         <line
                           x1={x1}
                           y1={y1}
@@ -1332,35 +1956,49 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
                   );
                 })}
 
-                {/* Live rubber-band preview while drawing shape/line */}
-                {drawShapeState && (() => {
-                  const { kind, startX, startY, curX, curY } = drawShapeState;
-                  if (kind === "line") {
+                {drawShapeState &&
+                  (() => {
+                    const { kind, startX, startY, curX, curY } = drawShapeState;
+                    if (kind === "line") {
+                      return (
+                        <line
+                          x1={startX * scaleX}
+                          y1={(pdfHeight - startY) * scaleY}
+                          x2={curX * scaleX}
+                          y2={(pdfHeight - curY) * scaleY}
+                          stroke="#2563EB"
+                          strokeWidth={2}
+                          strokeDasharray="4 2"
+                          pointerEvents="none"
+                        />
+                      );
+                    }
+                    const minX = Math.min(startX, curX);
+                    const minY = Math.min(startY, curY);
+                    const w = Math.abs(curX - startX);
+                    const h = Math.abs(curY - startY);
+                    const pos = pdfToCssRect(minX, minY, w, h);
+                    if (kind === "ellipse") {
+                      return (
+                        <ellipse
+                          cx={pos.left + pos.width / 2}
+                          cy={pos.top + pos.height / 2}
+                          rx={pos.width / 2}
+                          ry={pos.height / 2}
+                          stroke="#2563EB"
+                          strokeWidth={1.5}
+                          strokeDasharray="4 2"
+                          fill="rgba(37, 99, 235, 0.08)"
+                          pointerEvents="none"
+                        />
+                      );
+                    }
                     return (
-                      <line
-                        x1={startX * scaleX}
-                        y1={(pdfHeight - startY) * scaleY}
-                        x2={curX * scaleX}
-                        y2={(pdfHeight - curY) * scaleY}
-                        stroke="#2563EB"
-                        strokeWidth={2}
-                        strokeDasharray="4 2"
-                        pointerEvents="none"
-                      />
-                    );
-                  }
-                  const minX = Math.min(startX, curX);
-                  const minY = Math.min(startY, curY);
-                  const w = Math.abs(curX - startX);
-                  const h = Math.abs(curY - startY);
-                  const pos = pdfToCssRect(minX, minY, w, h);
-                  if (kind === "ellipse") {
-                    return (
-                      <ellipse
-                        cx={pos.left + pos.width / 2}
-                        cy={pos.top + pos.height / 2}
-                        rx={pos.width / 2}
-                        ry={pos.height / 2}
+                      <rect
+                        x={pos.left}
+                        y={pos.top}
+                        width={pos.width}
+                        height={pos.height}
                         stroke="#2563EB"
                         strokeWidth={1.5}
                         strokeDasharray="4 2"
@@ -1368,26 +2006,13 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
                         pointerEvents="none"
                       />
                     );
-                  }
-                  return (
-                    <rect
-                      x={pos.left}
-                      y={pos.top}
-                      width={pos.width}
-                      height={pos.height}
-                      stroke="#2563EB"
-                      strokeWidth={1.5}
-                      strokeDasharray="4 2"
-                      fill="rgba(37, 99, 235, 0.08)"
-                      pointerEvents="none"
-                    />
-                  );
-                })()}
+                  })()}
               </svg>
 
-              {/* 4. Added Images (real image preview + draggable + resize/rotate + non-destructive crop bars) */}
+              {/* 4. Added Images (transparent PNG supported + crop bars) */}
               {pageAddedImages.map((img) => {
-                const isDraggingThis = dragState?.kind === "addedImage" && dragState.id === img.id;
+                const isDraggingThis =
+                  dragState?.kind === "addedImage" && dragState.id === img.id;
                 const isTransforming =
                   transformState?.kind === "addedImage" && transformState.id === img.id;
                 const isCroppingThis = croppingImageId === img.id;
@@ -1440,6 +2065,7 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
                     className={`editor-added-image ${isDraggingThis ? "dragging" : ""}`}
                     style={{
                       ...pos,
+                      background: "transparent",
                       transform: drawRot ? `rotate(${drawRot}deg)` : undefined,
                       pointerEvents: activeTool === "select" ? "auto" : "none",
                     }}
@@ -1467,6 +2093,7 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
                       draggable={false}
                       className="editor-added-image-el"
                       style={{
+                        background: "transparent",
                         clipPath: `inset(${activeCrop.top * 100}% ${activeCrop.right * 100}% ${activeCrop.bottom * 100}% ${activeCrop.left * 100}%)`,
                       }}
                     />
@@ -1524,9 +2151,10 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
                 );
               })}
 
-              {/* 5. Added Text Boxes (draggable + direct inline editing + resize/rotate handles) */}
+              {/* 5. Added Text Boxes */}
               {pageAddedTexts.map((tb) => {
-                const isDraggingThis = dragState?.kind === "addedText" && dragState.id === tb.id;
+                const isDraggingThis =
+                  dragState?.kind === "addedText" && dragState.id === tb.id;
                 const isTransforming =
                   transformState?.kind === "addedText" && transformState.id === tb.id;
                 const drawX = isTransforming
@@ -1612,12 +2240,20 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
                     {isSelected &&
                       !isEditingInline &&
                       activeTool === "select" &&
-                      renderTransformHandles("addedText", tb.id, drawX, drawY, drawW, drawH, drawRot)}
+                      renderTransformHandles(
+                        "addedText",
+                        tb.id,
+                        drawX,
+                        drawY,
+                        drawW,
+                        drawH,
+                        drawRot,
+                      )}
                   </div>
                 );
               })}
 
-              {/* 6. Added Annotations (draggable + direct inline editing + resize/rotate handles) */}
+              {/* 6. Added Annotations */}
               {pageAddedAnnotations.map((an) => {
                 const isDraggingThis =
                   dragState?.kind === "addedAnnotation" && dragState.id === an.id;
@@ -1716,9 +2352,9 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
                 );
               })}
 
-              {/* 7. Selected Shape Transform Box (2-node + top-mid rotate for line; 4-corner + rotate for rect/ellipse) */}
+              {/* 7. Selected Shape Transform Box */}
               {selectedAddedShape &&
-                selectedAddedShape.pageNumber === currentPage &&
+                selectedAddedShape.pageId === activePageId &&
                 activeTool === "select" &&
                 (() => {
                   const sh = selectedAddedShape;
@@ -1756,7 +2392,6 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
                     });
                     const p1 = rotScreen(x1, y1);
                     const p2 = rotScreen(x2, y2);
-                    // Rotation handle: 22px above midpoint perpendicular to the line
                     const rotHandle = rotScreen(cx, cy - 22);
 
                     return (
@@ -1771,7 +2406,18 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
                           }}
                           title="拖曳調整起點"
                           onPointerDown={(e) =>
-                            startTransform(e, "line-start", "addedShape", sh.id, drawX, drawY, drawW, drawH, drawRot, { cx, cy })
+                            startTransform(
+                              e,
+                              "line-start",
+                              "addedShape",
+                              sh.id,
+                              drawX,
+                              drawY,
+                              drawW,
+                              drawH,
+                              drawRot,
+                              { cx, cy },
+                            )
                           }
                         />
                         <div
@@ -1784,18 +2430,37 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
                           }}
                           title="拖曳調整終點"
                           onPointerDown={(e) =>
-                            startTransform(e, "line-end", "addedShape", sh.id, drawX, drawY, drawW, drawH, drawRot, { cx, cy })
+                            startTransform(
+                              e,
+                              "line-end",
+                              "addedShape",
+                              sh.id,
+                              drawX,
+                              drawY,
+                              drawW,
+                              drawH,
+                              drawRot,
+                              { cx, cy },
+                            )
                           }
                         />
                         <div
                           className="editor-handle editor-handle-rotate"
-                          style={{
-                            left: rotHandle.x,
-                            top: rotHandle.y - 5,
-                          }}
+                          style={{ left: rotHandle.x, top: rotHandle.y - 5 }}
                           title="以直線中心旋轉"
                           onPointerDown={(e) =>
-                            startTransform(e, "rotate", "addedShape", sh.id, drawX, drawY, drawW, drawH, drawRot, { cx, cy })
+                            startTransform(
+                              e,
+                              "rotate",
+                              "addedShape",
+                              sh.id,
+                              drawX,
+                              drawY,
+                              drawW,
+                              drawH,
+                              drawRot,
+                              { cx, cy },
+                            )
                           }
                         />
                       </>
@@ -1804,7 +2469,12 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
 
                   const bx = drawW >= 0 ? drawX : drawX + drawW;
                   const by = drawH >= 0 ? drawY : drawY + drawH;
-                  const pos = pdfToCssRect(bx, by, Math.max(12, Math.abs(drawW)), Math.max(12, Math.abs(drawH)));
+                  const pos = pdfToCssRect(
+                    bx,
+                    by,
+                    Math.max(12, Math.abs(drawW)),
+                    Math.max(12, Math.abs(drawH)),
+                  );
                   return (
                     <div
                       className="editor-shape-transform-box"
@@ -1828,630 +2498,9 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
             </div>
           </div>
         </section>
-
-        {/* Right Properties Panel */}
-        <aside className="editor-props-pane" aria-label="物件屬性">
-          <div className="editor-pane-title">屬性</div>
-
-          {!selected && (
-            <div className="editor-props-empty">
-              <p>請在畫面上點擊既有文字、圖片或新增物件以檢視與編輯屬性。</p>
-              <p className="text-muted">
-                目前工具：
-                <strong>
-                  {activeTool === "select"
-                    ? "選取工具"
-                    : activeTool === "text"
-                      ? "新增文字（點擊頁面放置）"
-                      : activeTool === "image"
-                        ? "插入圖片（點擊頁面選擇圖片）"
-                        : activeTool === "annotation"
-                          ? "新增註解（點擊頁面放置）"
-                          : "新增圖形（點擊頁面放置）"}
-                </strong>
-              </p>
-              <div className="editor-font-actions">
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => void importFontDialog()}
-                >
-                  匯入字型 (.ttf / .otf)
-                </button>
-                <span className="text-muted">
-                  已偵測 {fonts.length} 款可用本機／匯入字型
-                </span>
-              </div>
-            </div>
-          )}
-
-          {/* Native Text Run Properties */}
-          {selectedNativeText && (
-            <div className="editor-props-form">
-              <div className="editor-prop-badge">PDF 原生既有文字</div>
-              <div className="editor-prop-meta">
-                原字型：{selectedNativeText.fontName}
-                {selectedNativeText.isSubsetFont ? "（子集字型）" : ""}
-              </div>
-              {selectedNativeText.editabilityNote && (
-                <div className="editor-prop-note">{selectedNativeText.editabilityNote}</div>
-              )}
-
-              <label className="editor-field">
-                <span>文字內容</span>
-                <textarea
-                  rows={3}
-                  value={selectedNativeTextEdit ? selectedNativeTextEdit.newText : selectedNativeText.text}
-                  disabled={selectedNativeTextEdit?.deleted}
-                  onChange={(e) =>
-                    updateNativeText(selectedNativeText, { newText: e.target.value })
-                  }
-                />
-              </label>
-
-              {selectedNativeTextEdit &&
-                !selectedNativeTextEdit.deleted &&
-                selectedNativeTextEdit.newText.length > selectedNativeText.text.length + 4 && (
-                  <div className="editor-prop-warn">
-                    提醒：修改後的文字長度明顯超過原文字範圍，可能會與鄰近物件重疊，建議微調字級。
-                  </div>
-                )}
-
-              <label className="editor-field">
-                <span>字型（修改含中文／日文時自動嵌入所選字型）</span>
-                <select
-                  value={selectedNativeTextEdit?.fontPath ?? ""}
-                  onChange={(e) =>
-                    updateNativeText(selectedNativeText, {
-                      fontPath: e.target.value || null,
-                    })
-                  }
-                >
-                  <option value="">保留原字型（僅限純英數且非子集）</option>
-                  {fonts
-                    .filter((f) => f.embeddingAllowed)
-                    .map((f) => (
-                      <option key={f.id} value={f.path}>
-                        {f.family} {f.source === "imported" ? "[匯入]" : ""}{" "}
-                        {f.supportsCjk ? "(支援中日文)" : ""}
-                      </option>
-                    ))}
-                </select>
-              </label>
-
-              <div className="editor-field-row">
-                <label className="editor-field">
-                  <span>字級 (pt)</span>
-                  <input
-                    type="number"
-                    min={4}
-                    max={144}
-                    step={0.5}
-                    value={selectedNativeTextEdit ? selectedNativeTextEdit.fontSize : selectedNativeText.fontSize}
-                    onChange={(e) =>
-                      updateNativeText(selectedNativeText, {
-                        fontSize: Math.max(4, Number(e.target.value) || 12),
-                      })
-                    }
-                  />
-                </label>
-                <label className="editor-field">
-                  <span>顏色</span>
-                  <input
-                    type="color"
-                    value={selectedNativeTextEdit ? selectedNativeTextEdit.color : selectedNativeText.color}
-                    onChange={(e) =>
-                      updateNativeText(selectedNativeText, { color: e.target.value })
-                    }
-                  />
-                </label>
-              </div>
-
-              <button
-                type="button"
-                className="btn btn-danger-solid btn-sm"
-                onClick={() => deleteNativeText(selectedNativeText)}
-              >
-                刪除既有文字
-              </button>
-            </div>
-          )}
-
-          {/* Native Image Properties */}
-          {selectedNativeImage && (
-            <div className="editor-props-form">
-              <div className="editor-prop-badge">PDF 既有圖片物件</div>
-              <div className="editor-prop-meta">
-                資源：{selectedNativeImage.xobjectName} ({selectedNativeImage.pixelWidth} ×{" "}
-                {selectedNativeImage.pixelHeight} px)
-              </div>
-              <div className="editor-prop-note">
-                支援調整位置、縮放尺寸或刪除；若需替換圖片，請刪除此圖片後使用「插入圖片」加入新圖。
-              </div>
-              <div className="editor-field-row">
-                <label className="editor-field">
-                  <span>X (pt)</span>
-                  <input
-                    type="number"
-                    value={Math.round(selectedNativeImageEdit ? selectedNativeImageEdit.x : selectedNativeImage.x)}
-                    onChange={(e) =>
-                      updateNativeImage(selectedNativeImage, { x: Number(e.target.value) || 0 })
-                    }
-                  />
-                </label>
-                <label className="editor-field">
-                  <span>Y (pt)</span>
-                  <input
-                    type="number"
-                    value={Math.round(selectedNativeImageEdit ? selectedNativeImageEdit.y : selectedNativeImage.y)}
-                    onChange={(e) =>
-                      updateNativeImage(selectedNativeImage, { y: Number(e.target.value) || 0 })
-                    }
-                  />
-                </label>
-              </div>
-              <div className="editor-field-row">
-                <label className="editor-field">
-                  <span>寬度 (pt)</span>
-                  <input
-                    type="number"
-                    min={8}
-                    value={Math.round(
-                      selectedNativeImageEdit ? selectedNativeImageEdit.width : selectedNativeImage.width,
-                    )}
-                    onChange={(e) =>
-                      updateNativeImage(selectedNativeImage, {
-                        width: Math.max(8, Number(e.target.value) || 8),
-                      })
-                    }
-                  />
-                </label>
-                <label className="editor-field">
-                  <span>高度 (pt)</span>
-                  <input
-                    type="number"
-                    min={8}
-                    value={Math.round(
-                      selectedNativeImageEdit ? selectedNativeImageEdit.height : selectedNativeImage.height,
-                    )}
-                    onChange={(e) =>
-                      updateNativeImage(selectedNativeImage, {
-                        height: Math.max(8, Number(e.target.value) || 8),
-                      })
-                    }
-                  />
-                </label>
-              </div>
-              <button
-                type="button"
-                className="btn btn-danger-solid btn-sm"
-                onClick={() => deleteNativeImage(selectedNativeImage)}
-              >
-                刪除圖片
-              </button>
-            </div>
-          )}
-
-          {/* Added Text Box Properties */}
-          {selectedAddedText && (
-            <div className="editor-props-form">
-              <div className="editor-prop-badge">新增文字方塊</div>
-              <label className="editor-field">
-                <span>文字內容</span>
-                <textarea
-                  rows={3}
-                  value={selectedAddedText.text}
-                  onChange={(e) => updateAddedText(selectedAddedText.id, { text: e.target.value })}
-                />
-              </label>
-              <label className="editor-field">
-                <span>字型</span>
-                <select
-                  value={selectedAddedText.fontPath ?? ""}
-                  onChange={(e) =>
-                    updateAddedText(selectedAddedText.id, { fontPath: e.target.value || null })
-                  }
-                >
-                  <option value="">標準 Helvetica（僅限英數）</option>
-                  {fonts
-                    .filter((f) => f.embeddingAllowed)
-                    .map((f) => (
-                      <option key={f.id} value={f.path}>
-                        {f.family} {f.source === "imported" ? "[匯入]" : ""}{" "}
-                        {f.supportsCjk ? "(支援中日文)" : ""}
-                      </option>
-                    ))}
-                </select>
-              </label>
-              <div className="editor-field-row">
-                <label className="editor-field">
-                  <span>字級 (pt)</span>
-                  <input
-                    type="number"
-                    min={6}
-                    max={144}
-                    value={selectedAddedText.fontSize}
-                    onChange={(e) =>
-                      updateAddedText(selectedAddedText.id, {
-                        fontSize: Math.max(6, Number(e.target.value) || 12),
-                      })
-                    }
-                  />
-                </label>
-                <label className="editor-field">
-                  <span>顏色</span>
-                  <input
-                    type="color"
-                    value={selectedAddedText.color}
-                    onChange={(e) =>
-                      updateAddedText(selectedAddedText.id, { color: e.target.value })
-                    }
-                  />
-                </label>
-              </div>
-              <label className="editor-field">
-                <span>對齊方式</span>
-                <select
-                  value={selectedAddedText.align}
-                  onChange={(e) =>
-                    updateAddedText(selectedAddedText.id, {
-                      align: e.target.value as "left" | "center" | "right",
-                    })
-                  }
-                >
-                  <option value="left">靠左對齊</option>
-                  <option value="center">置中對齊</option>
-                  <option value="right">靠右對齊</option>
-                </select>
-              </label>
-              <div className="editor-field-row">
-                <label className="editor-field">
-                  <span>X (pt)</span>
-                  <input
-                    type="number"
-                    value={Math.round(selectedAddedText.x)}
-                    onChange={(e) =>
-                      updateAddedText(selectedAddedText.id, { x: Number(e.target.value) || 0 })
-                    }
-                  />
-                </label>
-                <label className="editor-field">
-                  <span>Y (pt)</span>
-                  <input
-                    type="number"
-                    value={Math.round(selectedAddedText.y)}
-                    onChange={(e) =>
-                      updateAddedText(selectedAddedText.id, { y: Number(e.target.value) || 0 })
-                    }
-                  />
-                </label>
-              </div>
-              <div className="editor-field-row">
-                <label className="editor-field">
-                  <span>寬度</span>
-                  <input
-                    type="number"
-                    min={20}
-                    value={Math.round(selectedAddedText.width)}
-                    onChange={(e) =>
-                      updateAddedText(selectedAddedText.id, {
-                        width: Math.max(20, Number(e.target.value) || 20),
-                      })
-                    }
-                  />
-                </label>
-                <label className="editor-field">
-                  <span>高度</span>
-                  <input
-                    type="number"
-                    min={16}
-                    value={Math.round(selectedAddedText.height)}
-                    onChange={(e) =>
-                      updateAddedText(selectedAddedText.id, {
-                        height: Math.max(16, Number(e.target.value) || 16),
-                      })
-                    }
-                  />
-                </label>
-              </div>
-              <button
-                type="button"
-                className="btn btn-danger-solid btn-sm"
-                onClick={() => deleteSelected()}
-              >
-                刪除文字方塊
-              </button>
-            </div>
-          )}
-
-          {/* Added Image Properties */}
-          {selectedAddedImage && (
-            <div className="editor-props-form">
-              <div className="editor-prop-badge">新增圖片</div>
-              <div className="editor-prop-meta">{selectedAddedImage.previewName}</div>
-              <div className="editor-field-row">
-                <label className="editor-field">
-                  <span>X (pt)</span>
-                  <input
-                    type="number"
-                    value={Math.round(selectedAddedImage.x)}
-                    onChange={(e) =>
-                      updateAddedImage(selectedAddedImage.id, { x: Number(e.target.value) || 0 })
-                    }
-                  />
-                </label>
-                <label className="editor-field">
-                  <span>Y (pt)</span>
-                  <input
-                    type="number"
-                    value={Math.round(selectedAddedImage.y)}
-                    onChange={(e) =>
-                      updateAddedImage(selectedAddedImage.id, { y: Number(e.target.value) || 0 })
-                    }
-                  />
-                </label>
-              </div>
-              <div className="editor-field-row">
-                <label className="editor-field">
-                  <span>寬度</span>
-                  <input
-                    type="number"
-                    min={10}
-                    value={Math.round(selectedAddedImage.width)}
-                    onChange={(e) =>
-                      updateAddedImage(selectedAddedImage.id, {
-                        width: Math.max(10, Number(e.target.value) || 10),
-                      })
-                    }
-                  />
-                </label>
-                <label className="editor-field">
-                  <span>高度</span>
-                  <input
-                    type="number"
-                    min={10}
-                    value={Math.round(selectedAddedImage.height)}
-                    onChange={(e) =>
-                      updateAddedImage(selectedAddedImage.id, {
-                        height: Math.max(10, Number(e.target.value) || 10),
-                      })
-                    }
-                  />
-                </label>
-              </div>
-              <div className="editor-field-row">
-                <button
-                  type="button"
-                  className={`btn btn-sm ${croppingImageId === selectedAddedImage.id ? "btn-primary" : ""}`}
-                  onClick={() =>
-                    setCroppingImageId((prev) =>
-                      prev === selectedAddedImage.id ? null : selectedAddedImage.id,
-                    )
-                  }
-                >
-                  {croppingImageId === selectedAddedImage.id ? "完成裁剪" : "裁剪圖片"}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={
-                    selectedAddedImage.cropTop === 0 &&
-                    selectedAddedImage.cropRight === 0 &&
-                    selectedAddedImage.cropBottom === 0 &&
-                    selectedAddedImage.cropLeft === 0
-                  }
-                  onClick={() =>
-                    updateAddedImage(selectedAddedImage.id, {
-                      cropTop: 0,
-                      cropRight: 0,
-                      cropBottom: 0,
-                      cropLeft: 0,
-                    })
-                  }
-                >
-                  重設裁剪
-                </button>
-              </div>
-              <button
-                type="button"
-                className="btn btn-danger-solid btn-sm"
-                onClick={() => deleteSelected()}
-              >
-                刪除圖片
-              </button>
-            </div>
-          )}
-
-          {/* Added Shape Properties */}
-          {selectedAddedShape && (
-            <div className="editor-props-form">
-              <div className="editor-prop-badge">
-                基本圖形（
-                {selectedAddedShape.kind === "rect"
-                  ? "矩形"
-                  : selectedAddedShape.kind === "line"
-                    ? "直線"
-                    : "橢圓"}
-                ）
-              </div>
-              <div className="editor-field-row">
-                <label className="editor-field">
-                  <span>線條顏色</span>
-                  <input
-                    type="color"
-                    value={selectedAddedShape.strokeColor}
-                    onChange={(e) =>
-                      updateAddedShape(selectedAddedShape.id, { strokeColor: e.target.value })
-                    }
-                  />
-                </label>
-                <label className="editor-field">
-                  <span>線條粗細</span>
-                  <input
-                    type="number"
-                    min={0.5}
-                    max={20}
-                    step={0.5}
-                    value={selectedAddedShape.strokeWidth}
-                    onChange={(e) =>
-                      updateAddedShape(selectedAddedShape.id, {
-                        strokeWidth: Math.max(0.5, Number(e.target.value) || 1),
-                      })
-                    }
-                  />
-                </label>
-              </div>
-              {selectedAddedShape.kind !== "line" && (
-                <label className="editor-field">
-                  <span>填滿顏色</span>
-                  <div className="editor-field-row">
-                    <input
-                      type="checkbox"
-                      checked={selectedAddedShape.fillColor !== null}
-                      onChange={(e) =>
-                        updateAddedShape(selectedAddedShape.id, {
-                          fillColor: e.target.checked ? "#DBEAFE" : null,
-                        })
-                      }
-                    />
-                    {selectedAddedShape.fillColor !== null && (
-                      <input
-                        type="color"
-                        value={selectedAddedShape.fillColor}
-                        onChange={(e) =>
-                          updateAddedShape(selectedAddedShape.id, { fillColor: e.target.value })
-                        }
-                      />
-                    )}
-                  </div>
-                </label>
-              )}
-              <div className="editor-field-row">
-                <label className="editor-field">
-                  <span>X (pt)</span>
-                  <input
-                    type="number"
-                    value={Math.round(selectedAddedShape.x)}
-                    onChange={(e) =>
-                      updateAddedShape(selectedAddedShape.id, { x: Number(e.target.value) || 0 })
-                    }
-                  />
-                </label>
-                <label className="editor-field">
-                  <span>Y (pt)</span>
-                  <input
-                    type="number"
-                    value={Math.round(selectedAddedShape.y)}
-                    onChange={(e) =>
-                      updateAddedShape(selectedAddedShape.id, { y: Number(e.target.value) || 0 })
-                    }
-                  />
-                </label>
-              </div>
-              <div className="editor-field-row">
-                <label className="editor-field">
-                  <span>寬度</span>
-                  <input
-                    type="number"
-                    min={4}
-                    value={Math.round(selectedAddedShape.width)}
-                    onChange={(e) =>
-                      updateAddedShape(selectedAddedShape.id, {
-                        width: Math.max(4, Number(e.target.value) || 4),
-                      })
-                    }
-                  />
-                </label>
-                <label className="editor-field">
-                  <span>高度</span>
-                  <input
-                    type="number"
-                    min={4}
-                    value={Math.round(selectedAddedShape.height)}
-                    onChange={(e) =>
-                      updateAddedShape(selectedAddedShape.id, {
-                        height: Math.max(4, Number(e.target.value) || 4),
-                      })
-                    }
-                  />
-                </label>
-              </div>
-              <button
-                type="button"
-                className="btn btn-danger-solid btn-sm"
-                onClick={() => deleteSelected()}
-              >
-                刪除圖形
-              </button>
-            </div>
-          )}
-
-          {/* Added Annotation Properties */}
-          {selectedAddedAnnotation && (
-            <div className="editor-props-form">
-              <div className="editor-prop-badge">PDF 註解（非原有正文）</div>
-              <label className="editor-field">
-                <span>註解類型</span>
-                <select
-                  value={selectedAddedAnnotation.kind}
-                  onChange={(e) =>
-                    updateAddedAnnotation(selectedAddedAnnotation.id, {
-                      kind: e.target.value as "note" | "highlight" | "freetext",
-                      width: e.target.value === "note" ? 24 : 140,
-                      height: e.target.value === "note" ? 24 : 28,
-                    })
-                  }
-                >
-                  <option value="note">文字附註 (Sticky Note)</option>
-                  <option value="highlight">螢光標記 (Highlight)</option>
-                  <option value="freetext">自由文字註解 (FreeText)</option>
-                </select>
-              </label>
-              <label className="editor-field">
-                <span>註解內容</span>
-                <textarea
-                  rows={3}
-                  value={selectedAddedAnnotation.contents}
-                  onChange={(e) =>
-                    updateAddedAnnotation(selectedAddedAnnotation.id, { contents: e.target.value })
-                  }
-                />
-              </label>
-              <div className="editor-field-row">
-                <label className="editor-field">
-                  <span>作者</span>
-                  <input
-                    type="text"
-                    value={selectedAddedAnnotation.author}
-                    onChange={(e) =>
-                      updateAddedAnnotation(selectedAddedAnnotation.id, { author: e.target.value })
-                    }
-                  />
-                </label>
-                <label className="editor-field">
-                  <span>顏色</span>
-                  <input
-                    type="color"
-                    value={selectedAddedAnnotation.color}
-                    onChange={(e) =>
-                      updateAddedAnnotation(selectedAddedAnnotation.id, { color: e.target.value })
-                    }
-                  />
-                </label>
-              </div>
-              <button
-                type="button"
-                className="btn btn-danger-solid btn-sm"
-                onClick={() => deleteSelected()}
-              >
-                刪除註解
-              </button>
-            </div>
-          )}
-        </aside>
       </div>
 
-      {/* Bottom Status Bar */}
+      {/* Bottom Status Bar with Compact Design-Tool Scrub Numeric Controls */}
       <footer className="editor-statusbar">
         <div className="editor-status-left">
           <button
@@ -2464,12 +2513,12 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
             <IconChevronLeft size={14} />
           </button>
           <span>
-            第 {currentPage} / {docInfo.pageCount} 頁
+            第 {currentPage} / {edits.pages.length} 頁
           </span>
           <button
             type="button"
             className="editor-nav-mini"
-            disabled={currentPage >= docInfo.pageCount}
+            disabled={currentPage >= edits.pages.length}
             onClick={() => void setCurrentPage(currentPage + 1)}
             aria-label="下一頁"
           >
@@ -2478,7 +2527,187 @@ export default function EditorPage({ isDragging }: EditorPageProps) {
           <span className="editor-status-sep">|</span>
           <span>縮放 {Math.round(zoom * 100)}%</span>
           {loadingPage && <span>（正在解析頁面物件...）</span>}
+
+          {/* Selected object X / Y / Width / Height / Rotation */}
+          {selectedNativeImage && (
+            <div className="editor-status-metrics">
+              <span className="editor-status-sep">|</span>
+              <ScrubNumberInput
+                label="X"
+                value={selectedNativeImageEdit ? selectedNativeImageEdit.x : selectedNativeImage.x}
+                onChange={(v) => updateNativeImage(activePageId, selectedNativeImage, { x: v })}
+              />
+              <ScrubNumberInput
+                label="Y"
+                value={selectedNativeImageEdit ? selectedNativeImageEdit.y : selectedNativeImage.y}
+                onChange={(v) => updateNativeImage(activePageId, selectedNativeImage, { y: v })}
+              />
+              <ScrubNumberInput
+                label="寬"
+                min={8}
+                value={
+                  selectedNativeImageEdit ? selectedNativeImageEdit.width : selectedNativeImage.width
+                }
+                onChange={(v) => updateNativeImage(activePageId, selectedNativeImage, { width: v })}
+              />
+              <ScrubNumberInput
+                label="高"
+                min={8}
+                value={
+                  selectedNativeImageEdit
+                    ? selectedNativeImageEdit.height
+                    : selectedNativeImage.height
+                }
+                onChange={(v) =>
+                  updateNativeImage(activePageId, selectedNativeImage, { height: v })
+                }
+              />
+            </div>
+          )}
+
+          {selectedAddedText && (
+            <div className="editor-status-metrics">
+              <span className="editor-status-sep">|</span>
+              <ScrubNumberInput
+                label="X"
+                value={selectedAddedText.x}
+                onChange={(v) => updateAddedText(selectedAddedText.id, { x: v })}
+              />
+              <ScrubNumberInput
+                label="Y"
+                value={selectedAddedText.y}
+                onChange={(v) => updateAddedText(selectedAddedText.id, { y: v })}
+              />
+              <ScrubNumberInput
+                label="寬"
+                min={20}
+                value={selectedAddedText.width}
+                onChange={(v) => updateAddedText(selectedAddedText.id, { width: v })}
+              />
+              <ScrubNumberInput
+                label="高"
+                min={16}
+                value={selectedAddedText.height}
+                onChange={(v) => updateAddedText(selectedAddedText.id, { height: v })}
+              />
+              <ScrubNumberInput
+                label="角度"
+                min={-360}
+                max={360}
+                step={1}
+                precision={0}
+                unit="°"
+                value={selectedAddedText.rotation}
+                onChange={(v) => updateAddedText(selectedAddedText.id, { rotation: v })}
+              />
+            </div>
+          )}
+
+          {selectedAddedImage && (
+            <div className="editor-status-metrics">
+              <span className="editor-status-sep">|</span>
+              <ScrubNumberInput
+                label="X"
+                value={selectedAddedImage.x}
+                onChange={(v) => updateAddedImage(selectedAddedImage.id, { x: v })}
+              />
+              <ScrubNumberInput
+                label="Y"
+                value={selectedAddedImage.y}
+                onChange={(v) => updateAddedImage(selectedAddedImage.id, { y: v })}
+              />
+              <ScrubNumberInput
+                label="寬"
+                min={10}
+                value={selectedAddedImage.width}
+                onChange={(v) => updateAddedImage(selectedAddedImage.id, { width: v })}
+              />
+              <ScrubNumberInput
+                label="高"
+                min={10}
+                value={selectedAddedImage.height}
+                onChange={(v) => updateAddedImage(selectedAddedImage.id, { height: v })}
+              />
+              <ScrubNumberInput
+                label="角度"
+                min={-360}
+                max={360}
+                step={1}
+                precision={0}
+                unit="°"
+                value={selectedAddedImage.rotation}
+                onChange={(v) => updateAddedImage(selectedAddedImage.id, { rotation: v })}
+              />
+            </div>
+          )}
+
+          {selectedAddedShape && (
+            <div className="editor-status-metrics">
+              <span className="editor-status-sep">|</span>
+              <ScrubNumberInput
+                label="X"
+                value={selectedAddedShape.x}
+                onChange={(v) => updateAddedShape(selectedAddedShape.id, { x: v })}
+              />
+              <ScrubNumberInput
+                label="Y"
+                value={selectedAddedShape.y}
+                onChange={(v) => updateAddedShape(selectedAddedShape.id, { y: v })}
+              />
+              <ScrubNumberInput
+                label="寬"
+                min={selectedAddedShape.kind === "line" ? undefined : 4}
+                value={selectedAddedShape.width}
+                onChange={(v) => updateAddedShape(selectedAddedShape.id, { width: v })}
+              />
+              <ScrubNumberInput
+                label="高"
+                min={selectedAddedShape.kind === "line" ? undefined : 4}
+                value={selectedAddedShape.height}
+                onChange={(v) => updateAddedShape(selectedAddedShape.id, { height: v })}
+              />
+              <ScrubNumberInput
+                label="角度"
+                min={-360}
+                max={360}
+                step={1}
+                precision={0}
+                unit="°"
+                value={selectedAddedShape.rotation}
+                onChange={(v) => updateAddedShape(selectedAddedShape.id, { rotation: v })}
+              />
+            </div>
+          )}
+
+          {selectedAddedAnnotation && (
+            <div className="editor-status-metrics">
+              <span className="editor-status-sep">|</span>
+              <ScrubNumberInput
+                label="X"
+                value={selectedAddedAnnotation.x}
+                onChange={(v) => updateAddedAnnotation(selectedAddedAnnotation.id, { x: v })}
+              />
+              <ScrubNumberInput
+                label="Y"
+                value={selectedAddedAnnotation.y}
+                onChange={(v) => updateAddedAnnotation(selectedAddedAnnotation.id, { y: v })}
+              />
+              <ScrubNumberInput
+                label="寬"
+                min={16}
+                value={selectedAddedAnnotation.width}
+                onChange={(v) => updateAddedAnnotation(selectedAddedAnnotation.id, { width: v })}
+              />
+              <ScrubNumberInput
+                label="高"
+                min={16}
+                value={selectedAddedAnnotation.height}
+                onChange={(v) => updateAddedAnnotation(selectedAddedAnnotation.id, { height: v })}
+              />
+            </div>
+          )}
         </div>
+
         <div className="editor-status-right">
           {statusMessage && <span className="editor-status-ok">{statusMessage}</span>}
           {lastSavedPath && (

@@ -28,6 +28,7 @@ pub fn run() {
             commands::system::get_temp_dir_stats,
             commands::system::clear_temp_files,
             commands::system::reveal_in_explorer,
+            commands::system::open_external_url,
             commands::compress::inspect_pdf_files,
             commands::compress::start_compression_batch,
             commands::merge_split::start_merge_job,
@@ -47,6 +48,7 @@ pub fn run() {
             commands::editor::editor_inspect_page,
             commands::editor::editor_list_fonts,
             commands::editor::editor_import_font,
+            commands::editor::editor_read_font_data,
             commands::editor::editor_save_document,
             commands::editor::editor_read_image_preview,
         ])

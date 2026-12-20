@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 pub struct FontInfo {
     pub id: String,
     pub family: String,
+    pub family_en: Option<String>,
     pub postscript_name: String,
     pub path: String,
     pub source: FontSource,
@@ -29,6 +30,7 @@ pub enum FontSource {
 #[derive(Debug, Clone)]
 pub struct ParsedSfnt {
     pub family: String,
+    pub family_en: Option<String>,
     pub postscript_name: String,
     pub format: String, // "ttf" or "otf"
     pub is_truetype_outlines: bool,
@@ -75,7 +77,7 @@ impl ParsedSfnt {
         } else {
             self.advance_widths.last().copied().unwrap_or(self.units_per_em / 2)
         };
-        ((raw as u32 * 1000) / upm) as u16
+        ((raw as u32 * 1000 + upm / 2) / upm) as u16
     }
 
     /// Measures text width in PDF points at `font_size`.
@@ -276,7 +278,7 @@ pub fn parse_sfnt(data: &[u8]) -> Result<ParsedSfnt, String> {
     };
 
     // 5. name table
-    let (family, postscript_name) = parse_name_table(data, tables.get(b"name").copied());
+    let (family, family_en, postscript_name) = parse_name_table(data, tables.get(b"name").copied());
 
     // 6. cmap table
     let cmap = if let Some(&(off, len)) = tables.get(b"cmap") {
@@ -302,6 +304,7 @@ pub fn parse_sfnt(data: &[u8]) -> Result<ParsedSfnt, String> {
 
     Ok(ParsedSfnt {
         family,
+        family_en,
         postscript_name,
         format,
         is_truetype_outlines,
@@ -319,12 +322,12 @@ pub fn parse_sfnt(data: &[u8]) -> Result<ParsedSfnt, String> {
     })
 }
 
-fn parse_name_table(data: &[u8], table: Option<(usize, usize)>) -> (String, String) {
+fn parse_name_table(data: &[u8], table: Option<(usize, usize)>) -> (String, Option<String>, String) {
     let Some((off, len)) = table else {
-        return ("Unknown".to_string(), "Unknown".to_string());
+        return ("Unknown".to_string(), None, "Unknown".to_string());
     };
     if len < 6 {
-        return ("Unknown".to_string(), "Unknown".to_string());
+        return ("Unknown".to_string(), None, "Unknown".to_string());
     }
     let count = read_u16_be(data, off + 2).unwrap_or(0) as usize;
     let string_offset = read_u16_be(data, off + 4).unwrap_or(0) as usize;
@@ -387,6 +390,7 @@ fn parse_name_table(data: &[u8], table: Option<(usize, usize)>) -> (String, Stri
         }
     }
 
+    let family_en_clone = family_en.clone();
     let family = family_zh_tw
         .or(family_en)
         .or(family_any)
@@ -401,7 +405,7 @@ fn parse_name_table(data: &[u8], table: Option<(usize, usize)>) -> (String, Stri
     } else {
         ps
     };
-    (family, ps)
+    (family, family_en_clone, ps)
 }
 
 fn parse_cmap_table(data: &[u8], off: usize, len: usize) -> HashMap<u32, u16> {
@@ -651,6 +655,7 @@ fn scan_font_directory(dir: &Path, source: FontSource, out: &mut BTreeMap<String
             FontInfo {
                 id,
                 family: parsed.family,
+                family_en: parsed.family_en,
                 postscript_name: parsed.postscript_name,
                 path: path.to_string_lossy().to_string(),
                 source,
@@ -703,6 +708,7 @@ pub fn import_user_font(source_path: &Path) -> Result<FontInfo, String> {
     Ok(FontInfo {
         id: format!("imp:{file_name}"),
         family: parsed.family,
+        family_en: parsed.family_en,
         postscript_name: parsed.postscript_name,
         path: dest_path.to_string_lossy().to_string(),
         source: FontSource::Imported,

@@ -1,7 +1,7 @@
 use crate::engines::font_manager::{list_available_fonts, load_font_bytes_and_parse, ParsedSfnt};
-use crate::engines::qpdf::{QpdfAdapter, QpdfInput};
+use crate::engines::qpdf::{ComposePageSpec, QpdfAdapter, QpdfInput};
 use crate::engines::{CancellationToken, PdfEngineAdapter};
-use crate::fs_safe::{cleanup_temp_file, commit_temp_to_output, create_temp_pdf_path};
+use crate::fs_safe::{cleanup_temp_file, commit_temp_to_output_multi, create_temp_pdf_path};
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use image::GenericImageView;
@@ -191,12 +191,24 @@ pub struct AddedAnnotationObject {
     pub author: String,
 }
 
+/// Specification for one output page in the integrated page manager / editor save payload.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorPageSpec {
+    pub source_path: String,
+    pub source_page: u32,
+    #[serde(default)]
+    pub rotation_delta: u16,
+}
+
 /// Complete payload sent from the frontend when saving edited PDF.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EditorSavePayload {
     pub source_path: String,
     pub output_path: String,
+    #[serde(default)]
+    pub page_plan: Option<Vec<EditorPageSpec>>,
     pub text_edits: Vec<NativeTextEdit>,
     pub image_edits: Vec<NativeImageEdit>,
     pub added_texts: Vec<AddedTextBox>,
@@ -674,8 +686,9 @@ fn merge_text_runs_by_line(mut runs: Vec<EditorTextRun>) -> Vec<EditorTextRun> {
     merged
 }
 
-/// Applies all native edits, added texts/images/shapes, and annotations,
-/// writes to a managed temp file, verifies with `qpdf --check`, and moves to `output_path`.
+/// Applies page composition (reorder/rotate/duplicate/delete/insert) plus all native edits,
+/// added texts/images/shapes, and annotations, writes to a managed temp file, verifies with
+/// `qpdf --check`, and moves to `output_path`.
 pub async fn save_editor_document(payload: EditorSavePayload) -> Result<EditorSaveResult, String> {
     let source = PathBuf::from(&payload.source_path);
     let output = PathBuf::from(&payload.output_path);
@@ -683,36 +696,158 @@ pub async fn save_editor_document(payload: EditorSavePayload) -> Result<EditorSa
     if !source.is_file() {
         return Err("找不到原始 PDF 檔案。".to_string());
     }
-    if source == output {
-        return Err("為保護原始文件，編輯器預設另存新檔，請選擇不同的輸出檔名或位置。".to_string());
+
+    // Collect all source files referenced by page_plan so none can ever be overwritten.
+    let mut distinct_sources = vec![source.clone()];
+    if let Some(ref plan) = payload.page_plan {
+        if plan.is_empty() {
+            return Err("輸出文件至少需要保留 1 頁。".to_string());
+        }
+        for spec in plan {
+            let p = PathBuf::from(&spec.source_path);
+            if !p.is_file() {
+                return Err(format!("找不到插入的來源 PDF 檔案：{}", spec.source_path));
+            }
+            if !distinct_sources.iter().any(|s| s == &p) {
+                distinct_sources.push(p);
+            }
+        }
+    }
+
+    for src in &distinct_sources {
+        if src == &output {
+            return Err("為保護原始文件，編輯器預設另存新檔，請選擇不同的輸出檔名或位置。".to_string());
+        }
     }
 
     let (_tx, cancel) = CancellationToken::pair();
-    let temp_norm = normalize_pdf_for_lopdf(&source, cancel.clone()).await?;
+    let qpdf = QpdfAdapter::new(None);
+
+    let has_content_edits = !payload.text_edits.is_empty()
+        || !payload.image_edits.is_empty()
+        || !payload.added_texts.is_empty()
+        || !payload.added_images.is_empty()
+        || !payload.added_shapes.is_empty()
+        || !payload.added_annotations.is_empty();
+
+    // Determine whether page_plan differs from original source document order/rotation.
+    let orig_page_count = qpdf
+        .execute(
+            QpdfInput::ShowPageCount {
+                input_path: source.clone(),
+            },
+            cancel.clone(),
+        )
+        .await
+        .ok()
+        .and_then(|o| o.stdout.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+
+    let needs_page_compose = if let Some(ref plan) = payload.page_plan {
+        if plan.len() as u32 != orig_page_count {
+            true
+        } else {
+            plan.iter().enumerate().any(|(i, spec)| {
+                PathBuf::from(&spec.source_path) != source
+                    || spec.source_page != (i as u32) + 1
+                    || (spec.rotation_delta % 360) != 0
+            })
+        }
+    } else {
+        false
+    };
+
     let temp_edited = create_temp_pdf_path(&format!("editor-save-{}", uuid::Uuid::new_v4()))
         .map_err(|e| format!("無法建立輸出暫存檔：{e}"))?;
 
-    let payload_clone = payload.clone();
-    let temp_edited_clone = temp_edited.clone();
+    let warnings = if !needs_page_compose && !has_content_edits {
+        // Pure zero-edit export: copy original bytes verbatim (100% lossless preservation).
+        std::fs::copy(&source, &temp_edited)
+            .map_err(|e| format!("無法複製原始 PDF：{e}"))?;
+        Vec::new()
+    } else {
+        // Optional step 1: compose pages with qpdf if page order/rotation/sources changed.
+        let (working_source, temp_composed_opt) = if needs_page_compose {
+            let plan = payload.page_plan.as_ref().unwrap();
+            let specs: Vec<ComposePageSpec> = plan
+                .iter()
+                .map(|p| ComposePageSpec {
+                    source_path: PathBuf::from(&p.source_path),
+                    source_page: p.source_page,
+                    rotation_delta: p.rotation_delta % 360,
+                })
+                .collect();
+            let temp_composed =
+                create_temp_pdf_path(&format!("editor-compose-{}", uuid::Uuid::new_v4()))
+                    .map_err(|e| format!("無法建立頁面重組暫存檔：{e}"))?;
+            if let Err(err) = qpdf
+                .execute(
+                    QpdfInput::ComposePages {
+                        pages: specs,
+                        output_path: temp_composed.clone(),
+                    },
+                    cancel.clone(),
+                )
+                .await
+            {
+                cleanup_temp_file(&temp_composed);
+                cleanup_temp_file(&temp_edited);
+                return Err(format!("頁面重組失敗：{err}"));
+            }
+            (temp_composed.clone(), Some(temp_composed))
+        } else {
+            (source.clone(), None)
+        };
 
-    let warnings_res = tokio::task::spawn_blocking(move || {
-        let res = apply_edits_to_lopdf(&temp_norm, &temp_edited_clone, &payload_clone);
-        cleanup_temp_file(&temp_norm);
-        res
-    })
-    .await
-    .map_err(|e| format!("PDF 寫入任務失敗：{e}"))?;
+        if !has_content_edits {
+            // Only page management changes (no content overlays): move composed PDF directly.
+            let composed = temp_composed_opt.unwrap();
+            if let Err(e) = std::fs::rename(&composed, &temp_edited) {
+                if let Err(ce) = std::fs::copy(&composed, &temp_edited) {
+                    cleanup_temp_file(&composed);
+                    cleanup_temp_file(&temp_edited);
+                    return Err(format!("無法準備輸出暫存檔：{e} / {ce}"));
+                }
+                cleanup_temp_file(&composed);
+            }
+            Vec::new()
+        } else {
+            let temp_norm = match normalize_pdf_for_lopdf(&working_source, cancel.clone()).await {
+                Ok(p) => p,
+                Err(e) => {
+                    if let Some(tc) = temp_composed_opt {
+                        cleanup_temp_file(&tc);
+                    }
+                    cleanup_temp_file(&temp_edited);
+                    return Err(e);
+                }
+            };
+            if let Some(tc) = temp_composed_opt {
+                cleanup_temp_file(&tc);
+            }
 
-    let warnings = match warnings_res {
-        Ok(w) => w,
-        Err(e) => {
-            cleanup_temp_file(&temp_edited);
-            return Err(e);
+            let payload_clone = payload.clone();
+            let temp_edited_clone = temp_edited.clone();
+
+            let warnings_res = tokio::task::spawn_blocking(move || {
+                let res = apply_edits_to_lopdf(&temp_norm, &temp_edited_clone, &payload_clone);
+                cleanup_temp_file(&temp_norm);
+                res
+            })
+            .await
+            .map_err(|e| format!("PDF 寫入任務失敗：{e}"))?;
+
+            match warnings_res {
+                Ok(w) => w,
+                Err(e) => {
+                    cleanup_temp_file(&temp_edited);
+                    return Err(e);
+                }
+            }
         }
     };
 
     // Verify with qpdf --check & --show-npages before moving to destination
-    let qpdf = QpdfAdapter::new(None);
     let check_res = qpdf
         .execute(
             QpdfInput::Check {
@@ -740,7 +875,7 @@ pub async fn save_editor_document(payload: EditorSavePayload) -> Result<EditorSa
 
     let output_bytes = std::fs::metadata(&temp_edited).map(|m| m.len()).unwrap_or(0);
 
-    commit_temp_to_output(&temp_edited, &output, &source)
+    commit_temp_to_output_multi(&temp_edited, &output, &distinct_sources)
         .map_err(|e| format!("無法將已驗證的 PDF 移至目標位置：{e}"))?;
 
     Ok(EditorSaveResult {
@@ -845,163 +980,122 @@ fn apply_edits_to_lopdf(
         let page_added_shapes = added_shapes_by_page.get(&page_num);
         let page_added_annots = added_annots_by_page.get(&page_num);
 
-        let needs_content_rewrite = page_text_edits.is_some()
-            || page_image_edits.is_some()
-            || page_added_texts.is_some()
+        let has_native_edits = page_text_edits.is_some() || page_image_edits.is_some();
+        let has_added_overlays = page_added_texts.is_some()
             || page_added_images.is_some()
             || page_added_shapes.is_some();
 
-        if needs_content_rewrite {
-            let content_bytes = doc.get_page_content(page_id).unwrap_or_default();
-            let content = Content::decode(&content_bytes).unwrap_or(Content {
-                operations: Vec::new(),
-            });
+        let fallback_cjk_font_path: Option<String> = {
+            let fonts = list_available_fonts();
+            fonts
+                .iter()
+                .find(|f| f.format == "ttf" && f.embedding_allowed && f.supports_cjk)
+                .or_else(|| fonts.iter().find(|f| f.format == "ttf" && f.embedding_allowed))
+                .map(|f| f.path.clone())
+        };
 
-            let mut new_ops: Vec<Operation> = Vec::with_capacity(content.operations.len() + 32);
-            let has_replacement_texts = page_text_edits
-                .is_some_and(|m| m.values().any(|te| !te.deleted && !te.new_text.is_empty()));
-            let has_appended_overlays = has_replacement_texts
-                || page_added_shapes.is_some()
-                || page_added_images.is_some()
-                || page_added_texts.is_some();
-            if has_appended_overlays {
-                // Isolate existing page content stream graphics state (CTM, colors, Tc/Tw/Tz)
-                // so replacement native texts and appended images/shapes/texts always draw
-                // in clean identity PDF user-space coordinates without corrupting original text.
-                new_ops.push(Operation::new("q", vec![]));
-            }
-
+        if has_native_edits || has_added_overlays {
+            let mut overlay_ops: Vec<Operation> = Vec::with_capacity(64);
             let mut deferred_native_texts: Vec<&NativeTextEdit> = Vec::new();
+            let mut rewritten_base_ops: Option<Vec<Operation>> = None;
 
-            for (op_index, op) in content.operations.into_iter().enumerate() {
-                // Omit secondary operators that belonged to a merged line edit
-                if text_omit_ops_by_page
-                    .get(&page_num)
-                    .is_some_and(|set| set.contains(&op_index))
-                {
-                    continue;
-                }
-                // 1. Native text operator edit or deletion:
-                //    Remove the original text-showing operator from the stream cleanly.
-                //    If modified (not deleted), queue it to be drawn in clean identity CTM below.
-                if let Some(te) = page_text_edits.and_then(|m| m.get(&op_index)) {
-                    if !te.deleted && !te.new_text.is_empty() {
-                        deferred_native_texts.push(te);
-                    }
-                    continue;
-                }
+            if has_native_edits {
+                // Only decode & rewrite the original content stream when modifying/deleting native objects.
+                // Never silently replace an unreadable content stream with an empty one.
+                let content_bytes = doc
+                    .get_page_content(page_id)
+                    .map_err(|e| format!("無法讀取第 {page_num} 頁原始內容串流：{e}"))?;
+                let content = Content::decode(&content_bytes)
+                    .map_err(|e| format!("第 {page_num} 頁內容串流格式複雜或無法解析，已取消修改以避免損壞原有文字：{e}"))?;
 
-                // 2. Native image operator edit or deletion
-                if let Some(ie) = page_image_edits.and_then(|m| m.get(&op_index)) {
-                    if ie.deleted {
+                let mut base_ops: Vec<Operation> = Vec::with_capacity(content.operations.len() + 4);
+                base_ops.push(Operation::new("q", vec![]));
+
+                for (op_index, op) in content.operations.into_iter().enumerate() {
+                    if text_omit_ops_by_page
+                        .get(&page_num)
+                        .is_some_and(|set| set.contains(&op_index))
+                    {
                         continue;
                     }
-                    // Wrap with updated transform
-                    new_ops.push(Operation::new("q", vec![]));
-                    new_ops.push(Operation::new(
-                        "cm",
-                        vec![
-                            Object::Real(ie.width),
-                            Object::Real(0.0),
-                            Object::Real(0.0),
-                            Object::Real(ie.height),
-                            Object::Real(ie.x),
-                            Object::Real(ie.y),
-                        ],
-                    ));
-                    new_ops.push(op);
-                    new_ops.push(Operation::new("Q", vec![]));
-                    continue;
+                    if let Some(te) = page_text_edits.and_then(|m| m.get(&op_index)) {
+                        if !te.deleted && !te.new_text.is_empty() {
+                            deferred_native_texts.push(te);
+                        }
+                        continue;
+                    }
+                    if let Some(ie) = page_image_edits.and_then(|m| m.get(&op_index)) {
+                        if ie.deleted {
+                            continue;
+                        }
+                        base_ops.push(Operation::new("q", vec![]));
+                        base_ops.push(Operation::new(
+                            "cm",
+                            vec![
+                                Object::Real(ie.width),
+                                Object::Real(0.0),
+                                Object::Real(0.0),
+                                Object::Real(ie.height),
+                                Object::Real(ie.x),
+                                Object::Real(ie.y),
+                            ],
+                        ));
+                        base_ops.push(op);
+                        base_ops.push(Operation::new("Q", vec![]));
+                        continue;
+                    }
+                    base_ops.push(op);
                 }
-
-                new_ops.push(op);
+                base_ops.push(Operation::new("Q", vec![]));
+                rewritten_base_ops = Some(base_ops);
             }
 
-            if has_appended_overlays {
-                // Close the original content stream's graphics state so appended objects start in identity CTM
-                new_ops.push(Operation::new("Q", vec![]));
-            }
-
-            // 2.5 Draw modified native text runs in clean identity CTM with verified TrueType (.ttf) font
+            // 2.5 Draw modified native text runs in clean identity CTM with fallback splitting
             for te in deferred_native_texts {
                 let (r, g, b) = parse_hex_color(&te.color);
-                // Prefer user-selected TTF font; otherwise pick an available Windows TrueType CJK font
-                let fallback_ttf = || {
-                    let fonts = list_available_fonts();
-                    fonts
-                        .iter()
-                        .find(|f| f.format == "ttf" && f.embedding_allowed && f.supports_cjk)
-                        .or_else(|| fonts.iter().find(|f| f.format == "ttf" && f.embedding_allowed))
-                        .map(|f| f.path.clone())
-                };
+                let baseline_y = te.y + te.font_size * 0.22;
                 let chosen_fp = te
                     .font_path
-                    .clone()
-                    .filter(|p| {
-                        let lower = p.to_ascii_lowercase();
-                        lower.ends_with(".ttf") || lower.ends_with(".ttc")
-                    })
-                    .or_else(fallback_ttf);
+                    .as_deref()
+                    .or(if !te.new_text.is_ascii() {
+                        fallback_cjk_font_path.as_deref()
+                    } else {
+                        None
+                    });
 
-                if let Some(fp) = chosen_fp.as_deref() {
-                    let (res_name, parsed) = ensure_page_embedded_font(
+                if let Some(fp) = chosen_fp {
+                    emit_text_with_font_fallback(
                         &mut doc,
                         page_id,
+                        page_num,
+                        &mut overlay_ops,
+                        &te.new_text,
+                        te.x,
+                        baseline_y,
+                        te.font_size,
+                        (r, g, b),
                         fp,
+                        fallback_cjk_font_path.as_deref(),
+                        "left",
+                        0.0,
+                        0.0,
                         &mut font_cache,
                         &mut embedded_font_ids,
+                        &mut warnings,
                     )?;
-                    let missing = parsed.missing_chars(&te.new_text);
-                    if !missing.is_empty() {
-                        warnings.push(format!(
-                            "第 {page_num} 頁修改文字時，字型「{}」缺少部分字元（例如：{}）。",
-                            parsed.family,
-                            missing.iter().take(3).collect::<String>()
-                        ));
-                    }
-                    let gid_bytes = encode_text_as_gid_bytes(&te.new_text, &parsed);
-                    let baseline_y = te.y + te.font_size * 0.22;
-                    new_ops.push(Operation::new("q", vec![]));
-                    new_ops.push(Operation::new(
-                        "rg",
-                        vec![Object::Real(r), Object::Real(g), Object::Real(b)],
-                    ));
-                    new_ops.push(Operation::new("BT", vec![]));
-                    new_ops.push(Operation::new(
-                        "Tf",
-                        vec![Object::Name(res_name.into_bytes()), Object::Real(te.font_size)],
-                    ));
-                    new_ops.push(Operation::new(
-                        "Tm",
-                        vec![
-                            Object::Real(1.0),
-                            Object::Real(0.0),
-                            Object::Real(0.0),
-                            Object::Real(1.0),
-                            Object::Real(te.x),
-                            Object::Real(baseline_y),
-                        ],
-                    ));
-                    new_ops.push(Operation::new(
-                        "Tj",
-                        vec![Object::String(gid_bytes, StringFormat::Hexadecimal)],
-                    ));
-                    new_ops.push(Operation::new("ET", vec![]));
-                    new_ops.push(Operation::new("Q", vec![]));
                 } else {
                     let res_name = ensure_page_helvetica(&mut doc, page_id)?;
-                    let baseline_y = te.y + te.font_size * 0.22;
-                    new_ops.push(Operation::new("q", vec![]));
-                    new_ops.push(Operation::new(
+                    overlay_ops.push(Operation::new("q", vec![]));
+                    overlay_ops.push(Operation::new(
                         "rg",
                         vec![Object::Real(r), Object::Real(g), Object::Real(b)],
                     ));
-                    new_ops.push(Operation::new("BT", vec![]));
-                    new_ops.push(Operation::new(
+                    overlay_ops.push(Operation::new("BT", vec![]));
+                    overlay_ops.push(Operation::new(
                         "Tf",
                         vec![Object::Name(res_name.into_bytes()), Object::Real(te.font_size)],
                     ));
-                    new_ops.push(Operation::new(
+                    overlay_ops.push(Operation::new(
                         "Tm",
                         vec![
                             Object::Real(1.0),
@@ -1012,29 +1106,29 @@ fn apply_edits_to_lopdf(
                             Object::Real(baseline_y),
                         ],
                     ));
-                    new_ops.push(Operation::new(
+                    overlay_ops.push(Operation::new(
                         "Tj",
                         vec![Object::String(
                             te.new_text.as_bytes().to_vec(),
                             StringFormat::Literal,
                         )],
                     ));
-                    new_ops.push(Operation::new("ET", vec![]));
-                    new_ops.push(Operation::new("Q", vec![]));
+                    overlay_ops.push(Operation::new("ET", vec![]));
+                    overlay_ops.push(Operation::new("Q", vec![]));
                 }
             }
 
             // 3. Append added vector shapes
             if let Some(shapes) = page_added_shapes {
                 for sh in shapes {
-                    append_shape_ops(&mut new_ops, sh);
+                    append_shape_ops(&mut overlay_ops, sh);
                 }
             }
 
-            // 4. Append added images
+            // 4. Append added images (preserving alpha transparency via /SMask)
             if let Some(imgs) = page_added_images {
                 for (idx, img) in imgs.iter().enumerate() {
-                    let xobj_name = format!("EdImg{page_num}_{idx}");
+                    let base_xobj_name = format!("EdImg{page_num}_{idx}");
                     let ct = img.crop_top.clamp(0.0, 0.9);
                     let cb = img.crop_bottom.clamp(0.0, 0.9 - ct);
                     let cl = img.crop_left.clamp(0.0, 0.9);
@@ -1044,19 +1138,25 @@ fn apply_edits_to_lopdf(
                         Path::new(&img.source_path),
                         [ct, cr, cb, cl],
                     )?;
-                    register_page_xobject(&mut doc, page_id, &xobj_name, xobj_id)?;
+                    let xobj_name = ensure_page_resource_entry(
+                        &mut doc,
+                        page_id,
+                        b"XObject",
+                        &base_xobj_name,
+                        xobj_id,
+                    )?;
                     let draw_x = img.x + img.width * cl;
                     let draw_y = img.y + img.height * cb;
                     let draw_w = (img.width * (1.0 - cl - cr)).max(1.0);
                     let draw_h = (img.height * (1.0 - ct - cb)).max(1.0);
-                    new_ops.push(Operation::new("q", vec![]));
+                    overlay_ops.push(Operation::new("q", vec![]));
                     push_rotation_cm(
-                        &mut new_ops,
+                        &mut overlay_ops,
                         img.x + img.width / 2.0,
                         img.y + img.height / 2.0,
                         img.rotation,
                     );
-                    new_ops.push(Operation::new(
+                    overlay_ops.push(Operation::new(
                         "cm",
                         vec![
                             Object::Real(draw_w),
@@ -1067,11 +1167,11 @@ fn apply_edits_to_lopdf(
                             Object::Real(draw_y),
                         ],
                     ));
-                    new_ops.push(Operation::new(
+                    overlay_ops.push(Operation::new(
                         "Do",
                         vec![Object::Name(xobj_name.into_bytes())],
                     ));
-                    new_ops.push(Operation::new("Q", vec![]));
+                    overlay_ops.push(Operation::new("Q", vec![]));
                 }
             }
 
@@ -1084,88 +1184,74 @@ fn apply_edits_to_lopdf(
                     let (r, g, b) = parse_hex_color(&tb.color);
                     let line_height = tb.font_size * 1.25;
                     let lines: Vec<&str> = tb.text.split('\n').collect();
+                    // Automatically pick a CJK TrueType font if non-ASCII text has no explicit font selected.
+                    let chosen_fp = tb
+                        .font_path
+                        .as_deref()
+                        .or(if !tb.text.is_ascii() {
+                            fallback_cjk_font_path.as_deref()
+                        } else {
+                            None
+                        });
 
-                    if let Some(fp) = tb.font_path.as_deref() {
-                        let (res_name, parsed) = ensure_page_embedded_font(
-                            &mut doc,
-                            page_id,
-                            fp,
-                            &mut font_cache,
-                            &mut embedded_font_ids,
-                        )?;
-                        let missing = parsed.missing_chars(&tb.text);
-                        if !missing.is_empty() {
-                            warnings.push(format!(
-                                "第 {page_num} 頁新增文字時，字型「{}」缺少部分字元（例如：{}）。",
-                                parsed.family,
-                                missing.iter().take(3).collect::<String>()
-                            ));
-                        }
-                        new_ops.push(Operation::new("q", vec![]));
+                    if let Some(fp) = chosen_fp {
+                        overlay_ops.push(Operation::new("q", vec![]));
                         push_rotation_cm(
-                            &mut new_ops,
+                            &mut overlay_ops,
                             tb.x + tb.width / 2.0,
                             tb.y + tb.height / 2.0,
                             tb.rotation,
                         );
-                        new_ops.push(Operation::new(
-                            "rg",
-                            vec![Object::Real(r), Object::Real(g), Object::Real(b)],
-                        ));
-                        new_ops.push(Operation::new("BT", vec![]));
-                        new_ops.push(Operation::new(
-                            "Tf",
-                            vec![Object::Name(res_name.into_bytes()), Object::Real(tb.font_size)],
-                        ));
                         for (line_idx, line) in lines.iter().enumerate() {
-                            let line_w = parsed.measure_text_width(line, tb.font_size);
-                            let line_x = match tb.align.as_str() {
-                                "center" => tb.x + (tb.width - line_w).max(0.0) / 2.0,
-                                "right" => tb.x + (tb.width - line_w).max(0.0),
-                                _ => tb.x,
-                            };
-                            let line_y = tb.y + tb.height - tb.font_size - (line_idx as f32) * line_height;
-                            new_ops.push(Operation::new(
-                                "Tm",
-                                vec![
-                                    Object::Real(1.0),
-                                    Object::Real(0.0),
-                                    Object::Real(0.0),
-                                    Object::Real(1.0),
-                                    Object::Real(line_x),
-                                    Object::Real(line_y),
-                                ],
-                            ));
-                            let gid_bytes = encode_text_as_gid_bytes(line, &parsed);
-                            new_ops.push(Operation::new(
-                                "Tj",
-                                vec![Object::String(gid_bytes, StringFormat::Hexadecimal)],
-                            ));
+                            if line.is_empty() {
+                                continue;
+                            }
+                            let line_y =
+                                tb.y + tb.height - tb.font_size - (line_idx as f32) * line_height;
+                            emit_text_with_font_fallback(
+                                &mut doc,
+                                page_id,
+                                page_num,
+                                &mut overlay_ops,
+                                line,
+                                tb.x,
+                                line_y,
+                                tb.font_size,
+                                (r, g, b),
+                                fp,
+                                fallback_cjk_font_path.as_deref(),
+                                &tb.align,
+                                tb.width,
+                                0.0,
+                                &mut font_cache,
+                                &mut embedded_font_ids,
+                                &mut warnings,
+                            )?;
                         }
-                        new_ops.push(Operation::new("ET", vec![]));
-                        new_ops.push(Operation::new("Q", vec![]));
+                        overlay_ops.push(Operation::new("Q", vec![]));
                     } else {
                         // Standard 14 Helvetica fallback for pure ASCII
                         let res_name = ensure_page_helvetica(&mut doc, page_id)?;
-                        new_ops.push(Operation::new("q", vec![]));
+                        overlay_ops.push(Operation::new("q", vec![]));
                         push_rotation_cm(
-                            &mut new_ops,
+                            &mut overlay_ops,
                             tb.x + tb.width / 2.0,
                             tb.y + tb.height / 2.0,
                             tb.rotation,
                         );
-                        new_ops.push(Operation::new(
+                        overlay_ops.push(Operation::new(
                             "rg",
                             vec![Object::Real(r), Object::Real(g), Object::Real(b)],
                         ));
-                        new_ops.push(Operation::new("BT", vec![]));
-                        new_ops.push(Operation::new(
+                        overlay_ops.push(Operation::new("BT", vec![]));
+                        overlay_ops.push(Operation::new(
                             "Tf",
                             vec![Object::Name(res_name.into_bytes()), Object::Real(tb.font_size)],
                         ));
                         for (line_idx, line) in lines.iter().enumerate() {
-                            let line_y = tb.y + tb.height - tb.font_size - (line_idx as f32) * line_height;
-                            new_ops.push(Operation::new(
+                            let line_y =
+                                tb.y + tb.height - tb.font_size - (line_idx as f32) * line_height;
+                            overlay_ops.push(Operation::new(
                                 "Tm",
                                 vec![
                                     Object::Real(1.0),
@@ -1176,7 +1262,7 @@ fn apply_edits_to_lopdf(
                                     Object::Real(line_y),
                                 ],
                             ));
-                            new_ops.push(Operation::new(
+                            overlay_ops.push(Operation::new(
                                 "Tj",
                                 vec![Object::String(
                                     line.as_bytes().to_vec(),
@@ -1184,17 +1270,28 @@ fn apply_edits_to_lopdf(
                                 )],
                             ));
                         }
-                        new_ops.push(Operation::new("ET", vec![]));
-                        new_ops.push(Operation::new("Q", vec![]));
+                        overlay_ops.push(Operation::new("ET", vec![]));
+                        overlay_ops.push(Operation::new("Q", vec![]));
                     }
                 }
             }
 
-            let encoded = Content { operations: new_ops }
+            if let Some(mut base_ops) = rewritten_base_ops {
+                base_ops.extend(overlay_ops);
+                let encoded = Content { operations: base_ops }
+                    .encode()
+                    .map_err(|e| format!("無法編碼第 {page_num} 頁內容串流：{e}"))?;
+                doc.change_page_content(page_id, encoded)
+                    .map_err(|e| format!("無法更新第 {page_num} 頁內容：{e}"))?;
+            } else if !overlay_ops.is_empty() {
+                // Preserve original /Contents stream bytes untouched by wrapping in [q, <orig>, Q + overlay].
+                let overlay_bytes = Content {
+                    operations: overlay_ops,
+                }
                 .encode()
-                .map_err(|e| format!("無法編碼第 {page_num} 頁內容串流：{e}"))?;
-            doc.change_page_content(page_id, encoded)
-                .map_err(|e| format!("無法更新第 {page_num} 頁內容：{e}"))?;
+                .map_err(|e| format!("無法編碼第 {page_num} 頁疊加內容：{e}"))?;
+                append_overlay_streams_to_page(&mut doc, page_id, &overlay_bytes)?;
+            }
         }
 
         // 6. Append real PDF Annotations to page `/Annots`
@@ -1466,16 +1563,49 @@ fn embed_image_xobject(
         );
         Ok(doc.add_object(Object::Stream(stream)))
     } else {
-        // Composite RGBA over white background and compress with FlateDecode
+        // Preserve full RGBA alpha channel via a separate DeviceGray /SMask stream
+        // instead of compositing over white.
         let rgba = img.to_rgba8();
-        let mut rgb_buf = Vec::with_capacity((w * h * 3) as usize);
+        let pixel_count = (w * h) as usize;
+        let mut rgb_buf = Vec::with_capacity(pixel_count * 3);
+        let mut alpha_buf = Vec::with_capacity(pixel_count);
+        let mut has_transparency = false;
         for px in rgba.pixels() {
-            let a = px[3] as u32;
-            let inv = 255 - a;
-            rgb_buf.push(((px[0] as u32 * a + 255 * inv) / 255) as u8);
-            rgb_buf.push(((px[1] as u32 * a + 255 * inv) / 255) as u8);
-            rgb_buf.push(((px[2] as u32 * a + 255 * inv) / 255) as u8);
+            rgb_buf.push(px[0]);
+            rgb_buf.push(px[1]);
+            rgb_buf.push(px[2]);
+            let a = px[3];
+            if a < 255 {
+                has_transparency = true;
+            }
+            alpha_buf.push(a);
         }
+
+        let smask_id = if has_transparency {
+            let mut alpha_enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            alpha_enc
+                .write_all(&alpha_buf)
+                .map_err(|e| format!("圖片透明遮罩壓縮失敗：{e}"))?;
+            let alpha_compressed = alpha_enc
+                .finish()
+                .map_err(|e| format!("圖片透明遮罩壓縮失敗：{e}"))?;
+            let smask_stream = Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => w as i64,
+                    "Height" => h as i64,
+                    "ColorSpace" => "DeviceGray",
+                    "BitsPerComponent" => 8,
+                    "Filter" => "FlateDecode",
+                },
+                alpha_compressed,
+            );
+            Some(doc.add_object(Object::Stream(smask_stream)))
+        } else {
+            None
+        };
+
         let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
         encoder
             .write_all(&rgb_buf)
@@ -1483,18 +1613,19 @@ fn embed_image_xobject(
         let compressed = encoder
             .finish()
             .map_err(|e| format!("圖片壓縮失敗：{e}"))?;
-        let stream = Stream::new(
-            dictionary! {
-                "Type" => "XObject",
-                "Subtype" => "Image",
-                "Width" => w as i64,
-                "Height" => h as i64,
-                "ColorSpace" => "DeviceRGB",
-                "BitsPerComponent" => 8,
-                "Filter" => "FlateDecode",
-            },
-            compressed,
-        );
+        let mut img_dict = dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => w as i64,
+            "Height" => h as i64,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+            "Filter" => "FlateDecode",
+        };
+        if let Some(id) = smask_id {
+            img_dict.set("SMask", Object::Reference(id));
+        }
+        let stream = Stream::new(img_dict, compressed);
         Ok(doc.add_object(Object::Stream(stream)))
     }
 }
@@ -1561,19 +1692,31 @@ fn ensure_page_embedded_font(
         descriptor.set(font_file_key, Object::Reference(font_stream_id));
         let descriptor_id = doc.add_object(Object::Dictionary(descriptor));
 
-        // Build /ToUnicode CMap mapping GID -> Unicode (uncompressed for maximum reader compatibility)
-        let tounicode_bytes = build_tounicode_cmap(&parsed);
+        // Build /ToUnicode CMap mapping GID -> Unicode (supports non-BMP via UTF-16BE surrogates)
+        let tounicode_raw = build_tounicode_cmap(&parsed);
+        let mut tu_enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        tu_enc
+            .write_all(&tounicode_raw)
+            .map_err(|e| format!("ToUnicode 壓縮失敗：{e}"))?;
+        let tounicode_compressed = tu_enc
+            .finish()
+            .map_err(|e| format!("ToUnicode 壓縮失敗：{e}"))?;
         let tounicode_id = doc.add_object(Object::Stream(Stream::new(
-            dictionary! {},
-            tounicode_bytes,
+            dictionary! { "Filter" => "FlateDecode" },
+            tounicode_compressed,
         )));
 
         // Build /W array for common glyphs (ASCII + CJK mapped glyphs)
         let w_array = build_cid_widths_array(&parsed);
 
-        let cid_font_id = doc.add_object(Object::Dictionary(dictionary! {
+        let cid_subtype = if parsed.is_truetype_outlines {
+            "CIDFontType2"
+        } else {
+            "CIDFontType0"
+        };
+        let mut cid_dict = dictionary! {
             "Type" => "Font",
-            "Subtype" => "CIDFontType2",
+            "Subtype" => cid_subtype,
             "BaseFont" => parsed.postscript_name.as_str(),
             "CIDSystemInfo" => dictionary! {
                 "Registry" => Object::String(b"Adobe".to_vec(), StringFormat::Literal),
@@ -1583,8 +1726,11 @@ fn ensure_page_embedded_font(
             "FontDescriptor" => Object::Reference(descriptor_id),
             "DW" => 1000,
             "W" => Object::Array(w_array),
-            "CIDToGIDMap" => "Identity",
-        }));
+        };
+        if parsed.is_truetype_outlines {
+            cid_dict.set("CIDToGIDMap", "Identity");
+        }
+        let cid_font_id = doc.add_object(Object::Dictionary(cid_dict));
 
         let type0 = doc.add_object(Object::Dictionary(dictionary! {
             "Type" => "Font",
@@ -1599,8 +1745,8 @@ fn ensure_page_embedded_font(
         type0
     };
 
-    let res_name = format!("EdF{}", type0_id.0);
-    register_page_font(doc, page_id, &res_name, type0_id)?;
+    let base_res_name = format!("EdF{}", type0_id.0);
+    let res_name = ensure_page_resource_entry(doc, page_id, b"Font", &base_res_name, type0_id)?;
     Ok((res_name, parsed))
 }
 
@@ -1611,109 +1757,315 @@ fn ensure_page_helvetica(doc: &mut Document, page_id: ObjectId) -> Result<String
         "BaseFont" => "Helvetica",
         "Encoding" => "WinAnsiEncoding",
     }));
-    let res_name = format!("EdHelv{}", font_id.0);
-    register_page_font(doc, page_id, &res_name, font_id)?;
-    Ok(res_name)
+    let base_res_name = format!("EdHelv{}", font_id.0);
+    ensure_page_resource_entry(doc, page_id, b"Font", &base_res_name, font_id)
 }
 
-fn register_page_font(
+/// Emits a single line of text with glyph-level fallback splitting so missing glyphs
+/// (e.g., Traditional Chinese or symbols in a Latin font) automatically render using
+/// `fallback_font_path` instead of tofu/X boxes.
+#[allow(clippy::too_many_arguments)]
+fn emit_text_with_font_fallback(
     doc: &mut Document,
     page_id: ObjectId,
-    res_name: &str,
-    font_id: ObjectId,
+    page_num: u32,
+    ops: &mut Vec<Operation>,
+    text: &str,
+    start_x: f32,
+    baseline_y: f32,
+    font_size: f32,
+    color: (f32, f32, f32),
+    primary_font_path: &str,
+    fallback_font_path: Option<&str>,
+    align: &str,
+    box_width: f32,
+    _extra: f32,
+    font_cache: &mut HashMap<String, (Vec<u8>, ParsedSfnt)>,
+    embedded_font_ids: &mut HashMap<String, ObjectId>,
+    warnings: &mut Vec<String>,
 ) -> Result<(), String> {
-    let resources_id_opt = doc
-        .get_object(page_id)
-        .and_then(Object::as_dict)
-        .ok()
-        .and_then(|d| d.get(b"Resources").ok())
-        .and_then(|r| r.as_reference().ok());
+    let (primary_res, primary_parsed) =
+        ensure_page_embedded_font(doc, page_id, primary_font_path, font_cache, embedded_font_ids)?;
 
-    if let Some(res_id) = resources_id_opt {
-        let font_dict_ref = doc
-            .get_object(res_id)
-            .and_then(Object::as_dict)
-            .ok()
-            .and_then(|d| d.get(b"Font").ok())
-            .and_then(|f| f.as_reference().ok());
+    // Determine whether any character is missing in the primary font.
+    let missing_chars = primary_parsed.missing_chars(text);
+    let can_fallback = !missing_chars.is_empty()
+        && fallback_font_path.is_some_and(|fp| fp != primary_font_path);
 
-        if let Some(fd_id) = font_dict_ref {
-            if let Ok(fd) = doc.get_object_mut(fd_id).and_then(Object::as_dict_mut) {
-                fd.set(res_name, Object::Reference(font_id));
-                return Ok(());
+    let fallback_loaded = if can_fallback {
+        let fb_path = fallback_font_path.unwrap();
+        ensure_page_embedded_font(doc, page_id, fb_path, font_cache, embedded_font_ids).ok()
+    } else {
+        None
+    };
+
+    if !missing_chars.is_empty() {
+        if let Some((_, ref fb_parsed)) = fallback_loaded {
+            let still_missing: Vec<char> = missing_chars
+                .iter()
+                .copied()
+                .filter(|&ch| fb_parsed.glyph_id(ch) == 0)
+                .collect();
+            if !still_missing.is_empty() {
+                warnings.push(format!(
+                    "第 {page_num} 頁字型「{}」（含回退字型「{}」）缺少部分字元（例如：{}）。",
+                    primary_parsed.family,
+                    fb_parsed.family,
+                    still_missing.iter().take(3).collect::<String>()
+                ));
             }
-        }
-        if let Ok(res_dict) = doc.get_object_mut(res_id).and_then(Object::as_dict_mut) {
-            if let Ok(fd) = res_dict.get_mut(b"Font").and_then(Object::as_dict_mut) {
-                fd.set(res_name, Object::Reference(font_id));
-            } else {
-                res_dict.set("Font", dictionary! { res_name => Object::Reference(font_id) });
-            }
-            return Ok(());
-        }
-    }
-
-    let page_dict = doc
-        .get_object_mut(page_id)
-        .and_then(Object::as_dict_mut)
-        .map_err(|e| format!("無法更新頁面字型資源：{e}"))?;
-    if !page_dict.has(b"Resources") {
-        page_dict.set(
-            "Resources",
-            dictionary! { "Font" => dictionary! { res_name => Object::Reference(font_id) } },
-        );
-        return Ok(());
-    }
-    if let Ok(res_dict) = page_dict.get_mut(b"Resources").and_then(Object::as_dict_mut) {
-        if let Ok(fd) = res_dict.get_mut(b"Font").and_then(Object::as_dict_mut) {
-            fd.set(res_name, Object::Reference(font_id));
         } else {
-            res_dict.set("Font", dictionary! { res_name => Object::Reference(font_id) });
+            warnings.push(format!(
+                "第 {page_num} 頁字型「{}」缺少部分字元（例如：{}）。",
+                primary_parsed.family,
+                missing_chars.iter().take(3).collect::<String>()
+            ));
         }
     }
+
+    // Split text into contiguous runs selecting primary or fallback font per character.
+    let mut runs: Vec<(bool, String)> = Vec::new();
+    for ch in text.chars() {
+        let use_fallback = if let Some((_, ref fb_parsed)) = fallback_loaded {
+            ch != ' '
+                && !ch.is_control()
+                && primary_parsed.glyph_id(ch) == 0
+                && fb_parsed.glyph_id(ch) != 0
+        } else {
+            false
+        };
+        if let Some(last) = runs.last_mut() {
+            if last.0 == use_fallback {
+                last.1.push(ch);
+                continue;
+            }
+        }
+        runs.push((use_fallback, ch.to_string()));
+    }
+
+    let total_width: f32 = runs
+        .iter()
+        .map(|(use_fb, s)| {
+            if *use_fb {
+                fallback_loaded
+                    .as_ref()
+                    .map(|(_, p)| p.measure_text_width(s, font_size))
+                    .unwrap_or(0.0)
+            } else {
+                primary_parsed.measure_text_width(s, font_size)
+            }
+        })
+        .sum();
+
+    let mut cur_x = if box_width > 0.0 {
+        match align {
+            "center" => start_x + (box_width - total_width).max(0.0) / 2.0,
+            "right" => start_x + (box_width - total_width).max(0.0),
+            _ => start_x,
+        }
+    } else {
+        start_x
+    };
+
+    ops.push(Operation::new("q", vec![]));
+    ops.push(Operation::new(
+        "rg",
+        vec![
+            Object::Real(color.0),
+            Object::Real(color.1),
+            Object::Real(color.2),
+        ],
+    ));
+    ops.push(Operation::new("BT", vec![]));
+
+    for (use_fb, seg) in runs {
+        let (res_name, parsed) = if use_fb {
+            let (ref rn, ref p) = fallback_loaded.as_ref().unwrap();
+            (rn.as_str(), p)
+        } else {
+            (primary_res.as_str(), &primary_parsed)
+        };
+        let seg_w = parsed.measure_text_width(&seg, font_size);
+        let gid_bytes = encode_text_as_gid_bytes(&seg, parsed);
+        ops.push(Operation::new(
+            "Tf",
+            vec![
+                Object::Name(res_name.as_bytes().to_vec()),
+                Object::Real(font_size),
+            ],
+        ));
+        ops.push(Operation::new(
+            "Tm",
+            vec![
+                Object::Real(1.0),
+                Object::Real(0.0),
+                Object::Real(0.0),
+                Object::Real(1.0),
+                Object::Real(cur_x),
+                Object::Real(baseline_y),
+            ],
+        ));
+        ops.push(Operation::new(
+            "Tj",
+            vec![Object::String(gid_bytes, StringFormat::Hexadecimal)],
+        ));
+        cur_x += seg_w;
+    }
+
+    ops.push(Operation::new("ET", vec![]));
+    ops.push(Operation::new("Q", vec![]));
     Ok(())
 }
 
-fn register_page_xobject(
+/// Resolves the effective `/Resources` dictionary for `page_id` (including inherited `/Parent`
+/// dictionaries), deep-clones both `/Resources` and the target sub-dictionary (`Font`/`XObject`)
+/// so shared or inherited resources are never overwritten, resolves any key collisions, inserts
+/// `obj_id`, and returns the final unique resource name.
+fn ensure_page_resource_entry(
     doc: &mut Document,
     page_id: ObjectId,
-    res_name: &str,
-    xobj_id: ObjectId,
-) -> Result<(), String> {
-    let resources_id_opt = doc
-        .get_object(page_id)
-        .and_then(Object::as_dict)
-        .ok()
-        .and_then(|d| d.get(b"Resources").ok())
-        .and_then(|r| r.as_reference().ok());
-
-    if let Some(res_id) = resources_id_opt {
-        if let Ok(res_dict) = doc.get_object_mut(res_id).and_then(Object::as_dict_mut) {
-            if let Ok(xd) = res_dict.get_mut(b"XObject").and_then(Object::as_dict_mut) {
-                xd.set(res_name, Object::Reference(xobj_id));
-            } else {
-                res_dict.set("XObject", dictionary! { res_name => Object::Reference(xobj_id) });
-            }
-            return Ok(());
+    category: &[u8],
+    base_name: &str,
+    obj_id: ObjectId,
+) -> Result<String, String> {
+    // 1. Find effective /Resources dict (check page first, then walk /Parent chain).
+    let mut resolved_res_dict: Option<lopdf::Dictionary> = None;
+    let mut cursor = Some(page_id);
+    let mut visited = HashSet::new();
+    while let Some(cid) = cursor {
+        if !visited.insert(cid) {
+            break;
         }
+        let Ok(d) = doc.get_object(cid).and_then(Object::as_dict) else {
+            break;
+        };
+        if let Ok(res_entry) = d.get(b"Resources") {
+            match res_entry {
+                Object::Dictionary(rd) => {
+                    resolved_res_dict = Some(rd.clone());
+                    break;
+                }
+                Object::Reference(rid) => {
+                    if let Ok(rd) = doc.get_object(*rid).and_then(Object::as_dict) {
+                        resolved_res_dict = Some(rd.clone());
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        cursor = d.get(b"Parent").ok().and_then(|p| p.as_reference().ok());
     }
+
+    let mut res_dict = resolved_res_dict.unwrap_or_default();
+
+    // 2. Clone the target category sub-dictionary (inline or indirect Reference).
+    let mut cat_dict: lopdf::Dictionary = match res_dict.get(category) {
+        Ok(Object::Dictionary(d)) => d.clone(),
+        Ok(Object::Reference(rid)) => doc
+            .get_object(*rid)
+            .and_then(Object::as_dict)
+            .cloned()
+            .unwrap_or_default(),
+        _ => lopdf::Dictionary::new(),
+    };
+
+    // 3. Pick a collision-free resource name.
+    let mut final_name = base_name.to_string();
+    let mut suffix = 1u32;
+    while cat_dict.has(final_name.as_bytes()) {
+        final_name = format!("{base_name}_{suffix}");
+        suffix += 1;
+    }
+
+    // 4. Write the new entry into the cloned sub-dict, attach to cloned /Resources, and assign
+    //    the isolated /Resources directly onto this page without mutating any shared objects.
+    cat_dict.set(final_name.as_str(), Object::Reference(obj_id));
+    let cat_key = String::from_utf8_lossy(category).into_owned();
+    res_dict.set(cat_key, Object::Dictionary(cat_dict));
 
     let page_dict = doc
         .get_object_mut(page_id)
         .and_then(Object::as_dict_mut)
-        .map_err(|e| format!("無法更新頁面圖片資源：{e}"))?;
-    if let Ok(res_dict) = page_dict.get_mut(b"Resources").and_then(Object::as_dict_mut) {
-        if let Ok(xd) = res_dict.get_mut(b"XObject").and_then(Object::as_dict_mut) {
-            xd.set(res_name, Object::Reference(xobj_id));
-        } else {
-            res_dict.set("XObject", dictionary! { res_name => Object::Reference(xobj_id) });
-        }
-    } else {
-        page_dict.set(
-            "Resources",
-            dictionary! { "XObject" => dictionary! { res_name => Object::Reference(xobj_id) } },
-        );
+        .map_err(|e| format!("無法更新頁面資源字典：{e}"))?;
+    page_dict.set("Resources", Object::Dictionary(res_dict));
+
+    Ok(final_name)
+}
+
+/// Appends overlay drawing operations to a page WITHOUT decoding or modifying its original
+/// `/Contents` stream bytes, by wrapping existing streams with `q` ... `Q <overlay>`.
+fn append_overlay_streams_to_page(
+    doc: &mut Document,
+    page_id: ObjectId,
+    overlay_bytes: &[u8],
+) -> Result<(), String> {
+    let mut full_overlay = Vec::with_capacity(overlay_bytes.len() + 4);
+    full_overlay.extend_from_slice(b"Q\n");
+    full_overlay.extend_from_slice(overlay_bytes);
+
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(&full_overlay)
+        .map_err(|e| format!("疊加內容壓縮失敗：{e}"))?;
+    let compressed_overlay = encoder
+        .finish()
+        .map_err(|e| format!("疊加內容壓縮失敗：{e}"))?;
+    let overlay_stream_id = doc.add_object(Object::Stream(Stream::new(
+        dictionary! { "Filter" => "FlateDecode" },
+        compressed_overlay,
+    )));
+
+    let existing_contents: Vec<Object> = doc
+        .get_object(page_id)
+        .and_then(Object::as_dict)
+        .ok()
+        .and_then(|d| d.get(b"Contents").ok())
+        .map(|obj| match obj {
+            Object::Reference(rid) => {
+                // Reference may point to either a Stream or an Array of Stream references.
+                if let Ok(arr) = doc.get_object(*rid).and_then(Object::as_array) {
+                    arr.clone()
+                } else {
+                    vec![Object::Reference(*rid)]
+                }
+            }
+            Object::Array(arr) => arr.clone(),
+            other => vec![other.clone()],
+        })
+        .unwrap_or_default();
+
+    if existing_contents.is_empty() {
+        // Empty page: just attach the overlay stream without leading Q.
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(overlay_bytes)
+            .map_err(|e| format!("疊加內容壓縮失敗：{e}"))?;
+        let comp = enc
+            .finish()
+            .map_err(|e| format!("疊加內容壓縮失敗：{e}"))?;
+        let only_id = doc.add_object(Object::Stream(Stream::new(
+            dictionary! { "Filter" => "FlateDecode" },
+            comp,
+        )));
+        let page_dict = doc
+            .get_object_mut(page_id)
+            .and_then(Object::as_dict_mut)
+            .map_err(|e| format!("無法更新頁面內容：{e}"))?;
+        page_dict.set("Contents", Object::Reference(only_id));
+        return Ok(());
     }
+
+    let q_stream_id = doc.add_object(Object::Stream(Stream::new(dictionary! {}, b"q\n".to_vec())));
+    let mut new_arr = Vec::with_capacity(existing_contents.len() + 2);
+    new_arr.push(Object::Reference(q_stream_id));
+    new_arr.extend(existing_contents);
+    new_arr.push(Object::Reference(overlay_stream_id));
+
+    let page_dict = doc
+        .get_object_mut(page_id)
+        .and_then(Object::as_dict_mut)
+        .map_err(|e| format!("無法更新頁面內容陣列：{e}"))?;
+    page_dict.set("Contents", Object::Array(new_arr));
     Ok(())
 }
 
@@ -1726,12 +2078,52 @@ fn encode_text_as_gid_bytes(text: &str, parsed: &ParsedSfnt) -> Vec<u8> {
     bytes
 }
 
+fn tounicode_cp_priority(cp: u32) -> (u8, u32) {
+    // Prefer canonical printable ASCII, then CJK Unified Ideographs / regular BMP text,
+    // deprioritizing Kangxi Radicals (U+2E80..=U+2FDF), CJK Strokes (U+31C0..=U+31EF),
+    // Compatibility Ideographs (U+F900..=U+FAFF), and non-BMP planes so shared GIDs
+    // always map back to the canonical Unicode character (e.g. '一' U+4E00 over '㇐' U+31D0).
+    let tier = if (0x0020..=0x007E).contains(&cp) {
+        0
+    } else if (0x4E00..=0x9FFF).contains(&cp) {
+        1
+    } else if (0x2E80..=0x2FDF).contains(&cp)
+        || (0x31C0..=0x31EF).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+    {
+        3
+    } else if cp <= 0xFFFF {
+        2
+    } else {
+        4
+    };
+    (tier, cp)
+}
+
 fn build_tounicode_cmap(parsed: &ParsedSfnt) -> Vec<u8> {
-    // Invert cmap: GID -> Unicode (BMP entries for compact CMap)
-    let mut gid_to_uni: BTreeMap<u16, u16> = BTreeMap::new();
+    // Invert cmap: GID -> canonical Unicode (deterministic across HashMap seeds;
+    // supports both BMP and non-BMP via UTF-16BE surrogate pairs).
+    let mut gid_to_best: BTreeMap<u16, (u32, String)> = BTreeMap::new();
     for (&cp, &gid) in &parsed.cmap {
-        if cp <= 0xFFFF && gid != 0 {
-            gid_to_uni.entry(gid).or_insert(cp as u16);
+        if gid == 0 {
+            continue;
+        }
+        if let Some(ch) = char::from_u32(cp) {
+            let replace = match gid_to_best.get(&gid) {
+                None => true,
+                Some((existing_cp, _)) => {
+                    tounicode_cp_priority(cp) < tounicode_cp_priority(*existing_cp)
+                }
+            };
+            if replace {
+                let mut buf = [0u16; 2];
+                let encoded = ch.encode_utf16(&mut buf);
+                let mut hex = String::with_capacity(encoded.len() * 4);
+                for u in encoded.iter() {
+                    hex.push_str(&format!("{u:04X}"));
+                }
+                gid_to_best.insert(gid, (cp, hex));
+            }
         }
     }
 
@@ -1747,11 +2139,14 @@ fn build_tounicode_cmap(parsed: &ParsedSfnt) -> Vec<u8> {
          endcodespacerange\n",
     );
 
-    let entries: Vec<(u16, u16)> = gid_to_uni.into_iter().collect();
+    let entries: Vec<(u16, String)> = gid_to_best
+        .into_iter()
+        .map(|(gid, (_, hex))| (gid, hex))
+        .collect();
     for chunk in entries.chunks(100) {
         out.push_str(&format!("{} beginbfchar\n", chunk.len()));
-        for (gid, uni) in chunk {
-            out.push_str(&format!("<{gid:04X}> <{uni:04X}>\n"));
+        for (gid, uni_hex) in chunk {
+            out.push_str(&format!("<{gid:04X}> <{uni_hex}>\n"));
         }
         out.push_str("endbfchar\n");
     }
@@ -2270,6 +2665,7 @@ mod tests {
         let payload = EditorSavePayload {
             source_path: src.to_string_lossy().to_string(),
             output_path: out.to_string_lossy().to_string(),
+            page_plan: None,
             text_edits: vec![NativeTextEdit {
                 page_number: 1,
                 op_index: page_objs.text_runs[0].op_index,
@@ -2347,6 +2743,7 @@ mod tests {
         let same_path_payload = EditorSavePayload {
             source_path: src.to_string_lossy().to_string(),
             output_path: src.to_string_lossy().to_string(),
+            page_plan: None,
             text_edits: vec![],
             image_edits: vec![],
             added_texts: vec![],
@@ -2357,5 +2754,517 @@ mod tests {
         assert!(save_editor_document(same_path_payload).await.is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn create_two_page_inherited_resources_pdf(path: &Path) {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        // Indirect /Font dict inside inherited /Parent /Resources to catch resource clobbering bugs.
+        let font_dict_id = doc.add_object(dictionary! {
+            "F1" => font_id,
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => font_dict_id,
+        });
+        let content1 = Content {
+            operations: vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 14.into()]),
+                Operation::new("Td", vec![72.into(), 720.into()]),
+                Operation::new("Tj", vec![Object::string_literal("Original Page One")]),
+                Operation::new("ET", vec![]),
+            ],
+        };
+        let content2 = Content {
+            operations: vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 14.into()]),
+                Operation::new("Td", vec![72.into(), 720.into()]),
+                Operation::new("Tj", vec![Object::string_literal("Original Page Two")]),
+                Operation::new("ET", vec![]),
+            ],
+        };
+        let c1 = doc.add_object(Stream::new(dictionary! {}, content1.encode().unwrap()));
+        let c2 = doc.add_object(Stream::new(dictionary! {}, content2.encode().unwrap()));
+        let p1 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => c1,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        });
+        let p2 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => c2,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![p1.into(), p2.into()],
+                "Count" => 2,
+                "Resources" => resources_id,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        doc.save(path).unwrap();
+    }
+
+    fn create_transparent_png(path: &Path) {
+        let mut img = image::RgbaImage::new(8, 8);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            if x < 4 && y < 4 {
+                *px = image::Rgba([255, 0, 0, 0]); // fully transparent corner
+            } else if x >= 4 && y >= 4 {
+                *px = image::Rgba([0, 128, 255, 128]); // semi-transparent
+            } else {
+                *px = image::Rgba([16, 185, 129, 255]); // opaque
+            }
+        }
+        img.save(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn export_matrix_preserves_inherited_fonts_smask_and_page_plan() {
+        let dir = std::env::temp_dir().join(format!("pdf-editor-matrix-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("multi_inherited.pdf");
+        let png_path = dir.join("alpha.png");
+        create_two_page_inherited_resources_pdf(&src);
+        create_transparent_png(&png_path);
+        let orig_bytes = std::fs::read(&src).unwrap();
+
+        // Case 1: zero-edit export must preserve exact source bytes.
+        let out_noop = dir.join("out_noop.pdf");
+        let res_noop = save_editor_document(EditorSavePayload {
+            source_path: src.to_string_lossy().to_string(),
+            output_path: out_noop.to_string_lossy().to_string(),
+            page_plan: None,
+            text_edits: vec![],
+            image_edits: vec![],
+            added_texts: vec![],
+            added_images: vec![],
+            added_shapes: vec![],
+            added_annotations: vec![],
+        })
+        .await
+        .unwrap();
+        assert_eq!(res_noop.page_count, 2);
+        assert_eq!(std::fs::read(&out_noop).unwrap(), orig_bytes);
+
+        // Case 2: add single CJK + symbols + ASCII text box on page 1 (auto-picks CJK font).
+        let out_single = dir.join("out_single.pdf");
+        save_editor_document(EditorSavePayload {
+            source_path: src.to_string_lossy().to_string(),
+            output_path: out_single.to_string_lossy().to_string(),
+            page_plan: None,
+            text_edits: vec![],
+            image_edits: vec![],
+            added_texts: vec![AddedTextBox {
+                id: "t1".to_string(),
+                page_number: 1,
+                x: 72.0,
+                y: 660.0,
+                width: 300.0,
+                height: 36.0,
+                text: "繁體中文 ★ ABC 123".to_string(),
+                font_path: None,
+                font_size: 14.0,
+                color: "#111111".to_string(),
+                align: "left".to_string(),
+                rotation: 0.0,
+            }],
+            added_images: vec![],
+            added_shapes: vec![],
+            added_annotations: vec![],
+        })
+        .await
+        .unwrap();
+        let p1_single = inspect_editor_page(&out_single, 1).await.unwrap();
+        let t1_list: Vec<&str> = p1_single.text_runs.iter().map(|r| r.text.as_str()).collect();
+        assert!(
+            t1_list.iter().any(|t| t.contains("Original Page One")),
+            "original page 1 text lost: {t1_list:?}"
+        );
+        assert!(
+            t1_list.iter().any(|t| t.contains("繁體中文") && t.contains("ABC 123")),
+            "added CJK text missing: {t1_list:?}"
+        );
+
+        // Case 3: multiple texts + transparent PNG + shapes + untouched page 2 check.
+        let out_multi = dir.join("out_multi.pdf");
+        save_editor_document(EditorSavePayload {
+            source_path: src.to_string_lossy().to_string(),
+            output_path: out_multi.to_string_lossy().to_string(),
+            page_plan: None,
+            text_edits: vec![],
+            image_edits: vec![],
+            added_texts: vec![
+                AddedTextBox {
+                    id: "m1".to_string(),
+                    page_number: 1,
+                    x: 72.0,
+                    y: 620.0,
+                    width: 240.0,
+                    height: 32.0,
+                    text: "第一段繁中文字".to_string(),
+                    font_path: None,
+                    font_size: 12.0,
+                    color: "#1D4ED8".to_string(),
+                    align: "left".to_string(),
+                    rotation: 0.0,
+                },
+                AddedTextBox {
+                    id: "m2".to_string(),
+                    page_number: 1,
+                    x: 72.0,
+                    y: 580.0,
+                    width: 240.0,
+                    height: 32.0,
+                    text: "Second Block English".to_string(),
+                    font_path: None,
+                    font_size: 12.0,
+                    color: "#DC2626".to_string(),
+                    align: "center".to_string(),
+                    rotation: 0.0,
+                },
+            ],
+            added_images: vec![AddedImageObject {
+                id: "img1".to_string(),
+                page_number: 1,
+                source_path: png_path.to_string_lossy().to_string(),
+                x: 120.0,
+                y: 420.0,
+                width: 80.0,
+                height: 80.0,
+                rotation: 0.0,
+                crop_top: 0.0,
+                crop_right: 0.0,
+                crop_bottom: 0.0,
+                crop_left: 0.0,
+            }],
+            added_shapes: vec![
+                AddedShapeObject {
+                    id: "s1".to_string(),
+                    page_number: 1,
+                    kind: "rect".to_string(),
+                    x: 240.0,
+                    y: 420.0,
+                    width: 80.0,
+                    height: 60.0,
+                    stroke_color: "#1D4ED8".to_string(),
+                    fill_color: Some("#DBEAFE".to_string()),
+                    stroke_width: 1.5,
+                    rotation: 0.0,
+                },
+                AddedShapeObject {
+                    id: "s2".to_string(),
+                    page_number: 1,
+                    kind: "ellipse".to_string(),
+                    x: 340.0,
+                    y: 420.0,
+                    width: 70.0,
+                    height: 50.0,
+                    stroke_color: "#059669".to_string(),
+                    fill_color: None,
+                    stroke_width: 1.5,
+                    rotation: 0.0,
+                },
+            ],
+            added_annotations: vec![],
+        })
+        .await
+        .unwrap();
+
+        let p1_multi = inspect_editor_page(&out_multi, 1).await.unwrap();
+        let p2_multi = inspect_editor_page(&out_multi, 2).await.unwrap();
+        let p1_texts: Vec<&str> = p1_multi.text_runs.iter().map(|r| r.text.as_str()).collect();
+        let p2_texts: Vec<&str> = p2_multi.text_runs.iter().map(|r| r.text.as_str()).collect();
+        assert!(
+            p1_texts.iter().any(|t| t.contains("Original Page One")),
+            "p1 original lost: {p1_texts:?}"
+        );
+        assert!(
+            p1_texts.iter().any(|t| t.contains("第一段繁中文字")),
+            "p1 CJK missing: {p1_texts:?}"
+        );
+        assert!(
+            p2_texts.iter().any(|t| t.contains("Original Page Two")),
+            "p2 untouched text lost: {p2_texts:?}"
+        );
+
+        // Verify the embedded PNG actually has a DeviceGray /SMask stream (alpha preserved).
+        let multi_doc = Document::load(&out_multi).unwrap();
+        let mut found_smask = false;
+        for obj in multi_doc.objects.values() {
+            if let Ok(stream) = obj.as_stream() {
+                if let Ok(smask_ref) = stream.dict.get(b"SMask").and_then(Object::as_reference) {
+                    if let Ok(smask_stream) = multi_doc.get_object(smask_ref).and_then(Object::as_stream) {
+                        let cs = smask_stream.dict.get(b"ColorSpace").and_then(Object::as_name).ok();
+                        if cs == Some(b"DeviceGray") {
+                            found_smask = true;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found_smask, "expected transparent PNG to preserve DeviceGray /SMask");
+
+        // Verify /Contents was wrapped (Array) rather than rewritten when only adding overlays.
+        let p1_id = *multi_doc.get_pages().get(&1).unwrap();
+        let p1_dict = multi_doc.get_object(p1_id).unwrap().as_dict().unwrap();
+        assert!(
+            matches!(p1_dict.get(b"Contents"), Ok(Object::Array(_))),
+            "expected overlay-only page to use /Contents array preserving original stream"
+        );
+
+        // Case 4: page_plan reorder + duplicate + rotate + content overlay on new page 1.
+        let out_plan = dir.join("out_plan.pdf");
+        let res_plan = save_editor_document(EditorSavePayload {
+            source_path: src.to_string_lossy().to_string(),
+            output_path: out_plan.to_string_lossy().to_string(),
+            page_plan: Some(vec![
+                EditorPageSpec {
+                    source_path: src.to_string_lossy().to_string(),
+                    source_page: 2,
+                    rotation_delta: 90,
+                },
+                EditorPageSpec {
+                    source_path: src.to_string_lossy().to_string(),
+                    source_page: 1,
+                    rotation_delta: 0,
+                },
+                EditorPageSpec {
+                    source_path: src.to_string_lossy().to_string(),
+                    source_page: 2,
+                    rotation_delta: 180,
+                },
+            ]),
+            text_edits: vec![],
+            image_edits: vec![],
+            added_texts: vec![AddedTextBox {
+                id: "pl1".to_string(),
+                page_number: 1,
+                x: 72.0,
+                y: 660.0,
+                width: 240.0,
+                height: 30.0,
+                text: "After Reorder".to_string(),
+                font_path: None,
+                font_size: 12.0,
+                color: "#111111".to_string(),
+                align: "left".to_string(),
+                rotation: 0.0,
+            }],
+            added_images: vec![],
+            added_shapes: vec![],
+            added_annotations: vec![],
+        })
+        .await
+        .unwrap();
+        assert_eq!(res_plan.page_count, 3);
+        let plan_p1 = inspect_editor_page(&out_plan, 1).await.unwrap();
+        assert_eq!(plan_p1.rotation, 90);
+        let plan_p1_texts: Vec<&str> = plan_p1.text_runs.iter().map(|r| r.text.as_str()).collect();
+        assert!(plan_p1_texts.iter().any(|t| t.contains("Original Page Two")));
+        assert!(plan_p1_texts.iter().any(|t| t.contains("After Reorder")));
+
+        let plan_p2 = inspect_editor_page(&out_plan, 2).await.unwrap();
+        assert!(plan_p2.text_runs.iter().any(|r| r.text.contains("Original Page One")));
+
+        let plan_p3 = inspect_editor_page(&out_plan, 3).await.unwrap();
+        assert_eq!(plan_p3.rotation, 180);
+
+        // Source PDF must remain completely untouched.
+        assert_eq!(std::fs::read(&src).unwrap(), orig_bytes);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn generate_pdfjs_verification_outputs() {
+        let out_dir = std::path::PathBuf::from(
+            std::env::var("PDFTB_VERIFY_DIR").expect("PDFTB_VERIFY_DIR must be set"),
+        );
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("TEST_PDF")
+            .join("test_compressed.pdf");
+        assert!(src.is_file(), "missing TEST_PDF/test_compressed.pdf");
+
+        let png_path = out_dir.join("alpha.png");
+        create_transparent_png(&png_path);
+
+        // 1. Zero-edit export
+        let out_noop = out_dir.join("1_noop.pdf");
+        save_editor_document(EditorSavePayload {
+            source_path: src.to_string_lossy().to_string(),
+            output_path: out_noop.to_string_lossy().to_string(),
+            page_plan: None,
+            text_edits: vec![],
+            image_edits: vec![],
+            added_texts: vec![],
+            added_images: vec![],
+            added_shapes: vec![],
+            added_annotations: vec![],
+        })
+        .await
+        .unwrap();
+
+        // 2. Single CJK + symbol + ASCII text box
+        let out_single = out_dir.join("2_single_text.pdf");
+        save_editor_document(EditorSavePayload {
+            source_path: src.to_string_lossy().to_string(),
+            output_path: out_single.to_string_lossy().to_string(),
+            page_plan: None,
+            text_edits: vec![],
+            image_edits: vec![],
+            added_texts: vec![AddedTextBox {
+                id: "t1".to_string(),
+                page_number: 1,
+                x: 72.0,
+                y: 720.0,
+                width: 320.0,
+                height: 36.0,
+                text: "繁體中文測試 ★ ABC 123".to_string(),
+                font_path: None,
+                font_size: 16.0,
+                color: "#1D4ED8".to_string(),
+                align: "left".to_string(),
+                rotation: 0.0,
+            }],
+            added_images: vec![],
+            added_shapes: vec![],
+            added_annotations: vec![],
+        })
+        .await
+        .unwrap();
+
+        // 3. Multiple texts + transparent PNG + shapes
+        let out_multi = out_dir.join("3_multi_objects.pdf");
+        save_editor_document(EditorSavePayload {
+            source_path: src.to_string_lossy().to_string(),
+            output_path: out_multi.to_string_lossy().to_string(),
+            page_plan: None,
+            text_edits: vec![],
+            image_edits: vec![],
+            added_texts: vec![
+                AddedTextBox {
+                    id: "m1".to_string(),
+                    page_number: 1,
+                    x: 72.0,
+                    y: 700.0,
+                    width: 300.0,
+                    height: 36.0,
+                    text: "多物件繁中文字一 ★".to_string(),
+                    font_path: None,
+                    font_size: 14.0,
+                    color: "#DC2626".to_string(),
+                    align: "left".to_string(),
+                    rotation: 0.0,
+                },
+                AddedTextBox {
+                    id: "m2".to_string(),
+                    page_number: 1,
+                    x: 72.0,
+                    y: 660.0,
+                    width: 300.0,
+                    height: 36.0,
+                    text: "Multi-object English Text 2026".to_string(),
+                    font_path: None,
+                    font_size: 14.0,
+                    color: "#059669".to_string(),
+                    align: "center".to_string(),
+                    rotation: 0.0,
+                },
+            ],
+            added_images: vec![AddedImageObject {
+                id: "img1".to_string(),
+                page_number: 1,
+                source_path: png_path.to_string_lossy().to_string(),
+                x: 200.0,
+                y: 400.0,
+                width: 120.0,
+                height: 120.0,
+                rotation: 0.0,
+                crop_top: 0.0,
+                crop_right: 0.0,
+                crop_bottom: 0.0,
+                crop_left: 0.0,
+            }],
+            added_shapes: vec![
+                AddedShapeObject {
+                    id: "s1".to_string(),
+                    page_number: 1,
+                    kind: "rect".to_string(),
+                    x: 60.0,
+                    y: 400.0,
+                    width: 100.0,
+                    height: 60.0,
+                    stroke_color: "#1D4ED8".to_string(),
+                    fill_color: Some("#DBEAFE".to_string()),
+                    stroke_width: 2.0,
+                    rotation: 0.0,
+                },
+                AddedShapeObject {
+                    id: "s2".to_string(),
+                    page_number: 1,
+                    kind: "line".to_string(),
+                    x: 60.0,
+                    y: 380.0,
+                    width: 240.0,
+                    height: 0.0,
+                    stroke_color: "#111111".to_string(),
+                    fill_color: None,
+                    stroke_width: 1.5,
+                    rotation: 0.0,
+                },
+            ],
+            added_annotations: vec![],
+        })
+        .await
+        .unwrap();
+
+        // 4. Modify existing native text on page 1
+        let p1 = inspect_editor_page(&src, 1).await.unwrap();
+        let target = &p1.text_runs[0];
+        let out_edit = out_dir.join("4_edit_native.pdf");
+        save_editor_document(EditorSavePayload {
+            source_path: src.to_string_lossy().to_string(),
+            output_path: out_edit.to_string_lossy().to_string(),
+            page_plan: None,
+            text_edits: vec![NativeTextEdit {
+                page_number: 1,
+                op_index: target.op_index,
+                op_indices: target.op_indices.clone(),
+                x: target.x,
+                y: target.y,
+                new_text: "已修改原生文字 Modified OK".to_string(),
+                font_path: None,
+                font_size: target.font_size,
+                matrix_scale: target.matrix_scale,
+                color: "#1D4ED8".to_string(),
+                deleted: false,
+            }],
+            image_edits: vec![],
+            added_texts: vec![],
+            added_images: vec![],
+            added_shapes: vec![],
+            added_annotations: vec![],
+        })
+        .await
+        .unwrap();
     }
 }

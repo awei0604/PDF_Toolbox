@@ -1,4 +1,6 @@
-use crate::engines::font_manager::{import_user_font, list_available_fonts, FontInfo};
+use crate::engines::font_manager::{
+    extract_ttf_from_ttc, import_user_font, list_available_fonts, FontInfo,
+};
 use crate::engines::pdf_editor::{
     inspect_editor_document, inspect_editor_page, save_editor_document, EditorDocumentInfo,
     EditorPageObjects, EditorSavePayload, EditorSaveResult,
@@ -65,6 +67,22 @@ pub async fn editor_import_font(path: String) -> Result<FontInfo, String> {
     tokio::task::spawn_blocking(move || import_user_font(&pb))
         .await
         .map_err(|e| format!("匯入字型失敗：{e}"))?
+}
+
+#[tauri::command]
+pub async fn editor_read_font_data(path: String) -> Result<String, String> {
+    let pb = PathBuf::from(path);
+    tokio::task::spawn_blocking(move || {
+        let raw_bytes = std::fs::read(&pb).map_err(|e| format!("無法讀取字型檔案：{e}"))?;
+        let bytes = if raw_bytes.len() >= 4 && &raw_bytes[0..4] == b"ttcf" {
+            extract_ttf_from_ttc(&raw_bytes)?
+        } else {
+            raw_bytes
+        };
+        Ok(base64::engine::general_purpose::STANDARD.encode(&bytes))
+    })
+    .await
+    .map_err(|e| format!("字型讀取任務失敗：{e}"))?
 }
 
 #[tauri::command]

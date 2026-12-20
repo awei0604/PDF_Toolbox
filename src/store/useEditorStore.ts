@@ -1,8 +1,9 @@
 import { create } from "zustand";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { releasePdfDocument } from "../utils/pdfDocCache";
-import type { PreviewDocMeta } from "../types";
+import { acquirePdfDocument, releaseAllPdfDocuments, releasePdfDocument } from "../utils/pdfDocCache";
+import { expandPageSpecToNumbers } from "../utils/pageRange";
+import type { ManagedPageItem, PreviewDocMeta, RotationAngle } from "../types";
 
 export type EditorTool =
   | "select"
@@ -13,9 +14,12 @@ export type EditorTool =
   | "ellipse"
   | "annotation";
 
+export type InsertPosition = "afterSelected" | "start" | "end";
+
 export interface FontInfo {
   id: string;
   family: string;
+  familyEn?: string | null;
   postscriptName: string;
   path: string;
   source: "system" | "imported";
@@ -79,7 +83,8 @@ export interface EditorPageObjects {
 }
 
 export interface NativeTextEdit {
-  pageNumber: number;
+  pageId: string;
+  runId: string;
   opIndex: number;
   opIndices: number[];
   x: number;
@@ -93,7 +98,8 @@ export interface NativeTextEdit {
 }
 
 export interface NativeImageEdit {
-  pageNumber: number;
+  pageId: string;
+  imageId: string;
   opIndex: number;
   x: number;
   y: number;
@@ -104,7 +110,7 @@ export interface NativeImageEdit {
 
 export interface AddedTextBox {
   id: string;
-  pageNumber: number;
+  pageId: string;
   x: number;
   y: number;
   width: number;
@@ -119,7 +125,7 @@ export interface AddedTextBox {
 
 export interface AddedImageObject {
   id: string;
-  pageNumber: number;
+  pageId: string;
   sourcePath: string;
   previewName: string;
   previewDataUrl: string;
@@ -136,7 +142,7 @@ export interface AddedImageObject {
 
 export interface AddedShapeObject {
   id: string;
-  pageNumber: number;
+  pageId: string;
   kind: "rect" | "line" | "ellipse";
   x: number;
   y: number;
@@ -150,7 +156,7 @@ export interface AddedShapeObject {
 
 export interface AddedAnnotationObject {
   id: string;
-  pageNumber: number;
+  pageId: string;
   kind: "note" | "highlight" | "freetext";
   x: number;
   y: number;
@@ -163,14 +169,17 @@ export interface AddedAnnotationObject {
 }
 
 export type SelectedItem =
-  | { kind: "nativeText"; id: string; pageNumber: number; opIndex: number }
-  | { kind: "nativeImage"; id: string; pageNumber: number; opIndex: number }
+  | { kind: "nativeText"; id: string; pageId: string; opIndex: number }
+  | { kind: "nativeImage"; id: string; pageId: string; opIndex: number }
   | { kind: "addedText"; id: string }
   | { kind: "addedImage"; id: string }
   | { kind: "addedShape"; id: string }
   | { kind: "addedAnnotation"; id: string };
 
+export type EditorPageEntry = ManagedPageItem;
+
 interface EditSnapshot {
+  pages: EditorPageEntry[];
   textEdits: Record<string, NativeTextEdit>;
   imageEdits: Record<string, NativeImageEdit>;
   addedTexts: AddedTextBox[];
@@ -194,6 +203,7 @@ interface EditorSaveResult {
 
 function emptySnapshot(): EditSnapshot {
   return {
+    pages: [],
     textEdits: {},
     imageEdits: {},
     addedTexts: [],
@@ -205,6 +215,7 @@ function emptySnapshot(): EditSnapshot {
 
 function cloneSnapshot(s: EditSnapshot): EditSnapshot {
   return {
+    pages: structuredClone(s.pages),
     textEdits: structuredClone(s.textEdits),
     imageEdits: structuredClone(s.imageEdits),
     addedTexts: structuredClone(s.addedTexts),
@@ -214,7 +225,14 @@ function cloneSnapshot(s: EditSnapshot): EditSnapshot {
   };
 }
 
-function isSnapshotDirty(s: EditSnapshot): boolean {
+function computePagesSignature(pages: EditorPageEntry[]): string {
+  return pages.map((p) => `${p.docId}:${p.sourcePage}:${p.rotationDelta}`).join("|");
+}
+
+function isSnapshotDirty(s: EditSnapshot, savedPagesSignature: string): boolean {
+  if (savedPagesSignature && computePagesSignature(s.pages) !== savedPagesSignature) {
+    return true;
+  }
   return (
     Object.keys(s.textEdits).length > 0 ||
     Object.keys(s.imageEdits).length > 0 ||
@@ -223,6 +241,36 @@ function isSnapshotDirty(s: EditSnapshot): boolean {
     s.addedShapes.length > 0 ||
     s.addedAnnotations.length > 0
   );
+}
+
+function buildInitialPages(doc: PreviewDocMeta, isExternal: boolean): EditorPageEntry[] {
+  const items: EditorPageEntry[] = [];
+  for (let p = 1; p <= doc.pageCount; p += 1) {
+    items.push({
+      id: crypto.randomUUID(),
+      docId: doc.docId,
+      sourcePath: doc.path,
+      sourceName: doc.name,
+      sourcePage: p,
+      rotationDelta: 0,
+      isExternal,
+    });
+  }
+  return items;
+}
+
+function normalizeRotation(deg: number): RotationAngle {
+  const mod = ((deg % 360) + 360) % 360;
+  if (mod === 90 || mod === 180 || mod === 270) return mod;
+  return 0;
+}
+
+export function nativeEditKey(pageId: string, objectId: string): string {
+  return `${pageId}::${objectId}`;
+}
+
+function pageCacheKey(docId: string, sourcePage: number): string {
+  return `${docId}:${sourcePage}`;
 }
 
 let discardResolver: ((discard: boolean) => void) | null = null;
@@ -235,7 +283,10 @@ function nextId(prefix: string): string {
 interface EditorState {
   docInfo: EditorDocumentInfo | null;
   previewHandle: PreviewDocMeta | null;
-  currentPage: number;
+  loadedDocs: Record<string, PreviewDocMeta>;
+  savedPagesSignature: string;
+  currentPageId: string | null;
+  currentPage: number; // 1-based index into edits.pages
   zoom: number;
   activeTool: EditorTool;
   loadingDoc: boolean;
@@ -245,15 +296,21 @@ interface EditorState {
   statusMessage: string | null;
   lastSavedPath: string | null;
 
-  // Per-page inspected objects cache
-  pageObjects: Record<number, EditorPageObjects>;
+  // Per-source-page inspected objects cache keyed by `${docId}:${sourcePage}`
+  pageObjects: Record<string, EditorPageObjects>;
+
+  // Pending external PDF insert dialog state
+  pendingInsertDoc: PreviewDocMeta | null;
+  openingInsertDoc: boolean;
+  insertRangeSpec: string;
+  insertPosition: InsertPosition;
 
   // Fonts
   fonts: FontInfo[];
   fontsLoaded: boolean;
   defaultFontPath: string | null;
 
-  // Current edits & undo/redo stacks
+  // Current edits & undo/redo stacks (pages + content unified)
   edits: EditSnapshot;
   undoStack: EditSnapshot[];
   redoStack: EditSnapshot[];
@@ -272,24 +329,43 @@ interface EditorState {
   openPdfDialog: () => Promise<void>;
   openPdfPath: (path: string) => Promise<void>;
   closeDocument: () => Promise<void>;
-  setCurrentPage: (page: number) => Promise<void>;
+  setCurrentPage: (pageIndex1Based: number) => Promise<void>;
+  selectPageById: (pageId: string) => Promise<void>;
   setZoom: (zoom: number) => void;
   setActiveTool: (tool: EditorTool) => void;
   setSelected: (sel: SelectedItem | null) => void;
   setError: (err: string | null) => void;
 
-  // Editing mutations (all recorded in undo stack)
-  updateNativeText: (run: EditorTextRun, patch: Partial<NativeTextEdit>) => void;
-  deleteNativeText: (run: EditorTextRun) => void;
-  updateNativeImage: (img: EditorImageObject, patch: Partial<NativeImageEdit>) => void;
-  deleteNativeImage: (img: EditorImageObject) => void;
+  // Integrated page management actions
+  movePage: (fromIndex: number, toIndex: number) => void;
+  rotatePage: (index: number, delta: -90 | 90) => void;
+  duplicatePage: (index: number) => void;
+  deletePage: (index: number) => void;
+  prepareInsertPdfDialog: () => Promise<void>;
+  prepareInsertPdf: (path: string) => Promise<void>;
+  cancelInsertPdf: () => Promise<void>;
+  setInsertRangeSpec: (spec: string) => void;
+  setInsertPosition: (pos: InsertPosition) => void;
+  confirmInsertPages: () => Promise<void>;
 
-  addTextBox: (pageNumber: number, x: number, y: number) => void;
+  // Editing mutations (all recorded in undo stack)
+  updateNativeText: (pageId: string, run: EditorTextRun, patch: Partial<NativeTextEdit>) => void;
+  deleteNativeText: (pageId: string, run: EditorTextRun) => void;
+  updateNativeImage: (pageId: string, img: EditorImageObject, patch: Partial<NativeImageEdit>) => void;
+  deleteNativeImage: (pageId: string, img: EditorImageObject) => void;
+
+  addTextBox: (pageId: string, x: number, y: number) => void;
   updateAddedText: (id: string, patch: Partial<AddedTextBox>) => void;
-  addImageFromDialog: (pageNumber: number, x: number, y: number) => Promise<void>;
+  addImageDialogCentered: () => Promise<void>;
+  addImageFromPath: (
+    path: string,
+    targetPageId?: string,
+    offsetPx?: number,
+    explicitPos?: { x: number; y: number },
+  ) => Promise<void>;
   updateAddedImage: (id: string, patch: Partial<AddedImageObject>) => void;
   addShape: (
-    pageNumber: number,
+    pageId: string,
     kind: "rect" | "line" | "ellipse",
     x: number,
     y: number,
@@ -297,7 +373,7 @@ interface EditorState {
     height: number,
   ) => void;
   updateAddedShape: (id: string, patch: Partial<AddedShapeObject>) => void;
-  addAnnotation: (pageNumber: number, x: number, y: number) => void;
+  addAnnotation: (pageId: string, x: number, y: number) => void;
   updateAddedAnnotation: (id: string, patch: Partial<AddedAnnotationObject>) => void;
 
   deleteSelected: () => void;
@@ -323,14 +399,39 @@ export const useEditorStore = create<EditorState>((set, get) => {
       edits: nextSnapshot,
       undoStack: nextUndo,
       redoStack: [],
-      hasUnsavedChanges: isSnapshotDirty(nextSnapshot),
+      hasUnsavedChanges: isSnapshotDirty(nextSnapshot, get().savedPagesSignature),
       statusMessage: null,
     });
+  }
+
+  async function ensurePageObjectsLoaded(entry: EditorPageEntry) {
+    const key = pageCacheKey(entry.docId, entry.sourcePage);
+    if (get().pageObjects[key]) return;
+
+    set({ loadingPage: true });
+    try {
+      const objs = await invoke<EditorPageObjects>("editor_inspect_page", {
+        path: entry.sourcePath,
+        pageNumber: entry.sourcePage,
+      });
+      set((s) => ({
+        pageObjects: { ...s.pageObjects, [key]: objs },
+        loadingPage: false,
+      }));
+    } catch (err) {
+      set({
+        loadingPage: false,
+        error: `無法解析來源第 ${entry.sourcePage} 頁物件：${String(err)}`,
+      });
+    }
   }
 
   return {
     docInfo: null,
     previewHandle: null,
+    loadedDocs: {},
+    savedPagesSignature: "",
+    currentPageId: null,
     currentPage: 1,
     zoom: 1.0,
     activeTool: "select",
@@ -341,6 +442,10 @@ export const useEditorStore = create<EditorState>((set, get) => {
     statusMessage: null,
     lastSavedPath: null,
     pageObjects: {},
+    pendingInsertDoc: null,
+    openingInsertDoc: false,
+    insertRangeSpec: "",
+    insertPosition: "afterSelected",
     fonts: [],
     fontsLoaded: false,
     defaultFontPath: null,
@@ -407,10 +512,14 @@ export const useEditorStore = create<EditorState>((set, get) => {
         if (!discard) return;
       }
 
-      const prevHandle = get().previewHandle;
-      if (prevHandle) {
-        void releasePdfDocument(prevHandle.docId);
-        void invoke("release_preview_pdfs", { docIds: [prevHandle.docId] }).catch(() => {});
+      const prevDocIds = Object.keys(get().loadedDocs);
+      const pending = get().pendingInsertDoc;
+      if (pending && !prevDocIds.includes(pending.docId)) {
+        prevDocIds.push(pending.docId);
+      }
+      if (prevDocIds.length > 0) {
+        await releaseAllPdfDocuments();
+        void invoke("release_preview_pdfs", { docIds: prevDocIds }).catch(() => {});
       }
 
       set({
@@ -419,6 +528,8 @@ export const useEditorStore = create<EditorState>((set, get) => {
         statusMessage: null,
         selected: null,
         pageObjects: {},
+        pendingInsertDoc: null,
+        insertRangeSpec: "",
         edits: emptySnapshot(),
         undoStack: [],
         redoStack: [],
@@ -434,6 +545,8 @@ export const useEditorStore = create<EditorState>((set, get) => {
           set({
             docInfo: info,
             previewHandle: null,
+            loadedDocs: {},
+            currentPageId: null,
             loadingDoc: false,
             error: info.warnings[0] ?? "此 PDF 受密碼保護，無法直接編輯。",
           });
@@ -441,20 +554,32 @@ export const useEditorStore = create<EditorState>((set, get) => {
         }
 
         const handle = await invoke<PreviewDocMeta>("open_preview_pdf", { path });
+        const initialPages = buildInitialPages(handle, false);
+        const sig = computePagesSignature(initialPages);
+        const firstPageId = initialPages[0]?.id ?? null;
+
         set({
           docInfo: info,
           previewHandle: handle,
+          loadedDocs: { [handle.docId]: handle },
+          savedPagesSignature: sig,
+          edits: { ...emptySnapshot(), pages: initialPages },
+          currentPageId: firstPageId,
           currentPage: 1,
           zoom: 1.0,
           activeTool: "select",
           loadingDoc: false,
         });
 
-        await get().setCurrentPage(1);
+        if (initialPages[0]) {
+          await ensurePageObjectsLoaded(initialPages[0]);
+        }
       } catch (err) {
         set({
           docInfo: null,
           previewHandle: null,
+          loadedDocs: {},
+          currentPageId: null,
           loadingDoc: false,
           error: String(err),
         });
@@ -466,16 +591,21 @@ export const useEditorStore = create<EditorState>((set, get) => {
         const discard = await get().requestDiscardConfirmation();
         if (!discard) return;
       }
-      const prevHandle = get().previewHandle;
-      if (prevHandle) {
-        void releasePdfDocument(prevHandle.docId);
-        void invoke("release_preview_pdfs", { docIds: [prevHandle.docId] }).catch(() => {});
+      const prevDocIds = Object.keys(get().loadedDocs);
+      const pending = get().pendingInsertDoc;
+      if (pending && !prevDocIds.includes(pending.docId)) {
+        prevDocIds.push(pending.docId);
       }
       set({
         docInfo: null,
         previewHandle: null,
+        loadedDocs: {},
+        savedPagesSignature: "",
+        currentPageId: null,
         currentPage: 1,
         pageObjects: {},
+        pendingInsertDoc: null,
+        insertRangeSpec: "",
         edits: emptySnapshot(),
         undoStack: [],
         redoStack: [],
@@ -485,33 +615,32 @@ export const useEditorStore = create<EditorState>((set, get) => {
         statusMessage: null,
         lastSavedPath: null,
       });
-    },
-
-    setCurrentPage: async (page: number) => {
-      const info = get().docInfo;
-      if (!info) return;
-      const clamped = Math.max(1, Math.min(info.pageCount, page));
-      set({ currentPage: clamped, selected: null });
-
-      if (get().pageObjects[clamped]) return;
-
-      set({ loadingPage: true });
-      try {
-        const objs = await invoke<EditorPageObjects>("editor_inspect_page", {
-          path: info.path,
-          pageNumber: clamped,
-        });
-        set((s) => ({
-          pageObjects: { ...s.pageObjects, [clamped]: objs },
-          loadingPage: false,
-        }));
-      } catch (err) {
-        set({ loadingPage: false, error: `無法解析第 ${clamped} 頁物件：${String(err)}` });
+      await releaseAllPdfDocuments();
+      if (prevDocIds.length > 0) {
+        void invoke("release_preview_pdfs", { docIds: prevDocIds }).catch(() => {});
       }
     },
 
+    setCurrentPage: async (pageIndex1Based: number) => {
+      const pages = get().edits.pages;
+      if (pages.length === 0) return;
+      const idx = Math.max(0, Math.min(pages.length - 1, pageIndex1Based - 1));
+      const entry = pages[idx];
+      set({ currentPage: idx + 1, currentPageId: entry.id, selected: null });
+      await ensurePageObjectsLoaded(entry);
+    },
+
+    selectPageById: async (pageId: string) => {
+      const pages = get().edits.pages;
+      const idx = pages.findIndex((p) => p.id === pageId);
+      if (idx === -1) return;
+      const entry = pages[idx];
+      set({ currentPage: idx + 1, currentPageId: entry.id, selected: null });
+      await ensurePageObjectsLoaded(entry);
+    },
+
     setZoom: (zoom: number) => {
-      set({ zoom: Math.max(0.5, Math.min(2.5, Math.round(zoom * 100) / 100)) });
+      set({ zoom: Math.max(0.35, Math.min(3.0, Math.round(zoom * 100) / 100)) });
     },
 
     setActiveTool: (tool: EditorTool) => {
@@ -524,10 +653,237 @@ export const useEditorStore = create<EditorState>((set, get) => {
 
     setError: (err: string | null) => set({ error: err }),
 
-    updateNativeText: (run, patch) => {
+    movePage: (fromIndex, toIndex) => {
+      const pages = get().edits.pages;
+      if (
+        fromIndex === toIndex ||
+        fromIndex < 0 ||
+        toIndex < 0 ||
+        fromIndex >= pages.length ||
+        toIndex >= pages.length
+      ) {
+        return;
+      }
+      const activeId = get().currentPageId;
       commitEdit((draft) => {
-        const prev = draft.textEdits[run.id] ?? {
-          pageNumber: run.pageNumber,
+        const [moved] = draft.pages.splice(fromIndex, 1);
+        draft.pages.splice(toIndex, 0, moved);
+      });
+      const nextPages = get().edits.pages;
+      const nextIdx = activeId ? nextPages.findIndex((p) => p.id === activeId) : toIndex;
+      set({
+        currentPage: (nextIdx >= 0 ? nextIdx : toIndex) + 1,
+        currentPageId: nextPages[nextIdx >= 0 ? nextIdx : toIndex]?.id ?? null,
+        error: null,
+      });
+    },
+
+    rotatePage: (index, delta) => {
+      const pages = get().edits.pages;
+      if (index < 0 || index >= pages.length) return;
+      commitEdit((draft) => {
+        const target = draft.pages[index];
+        if (target) {
+          target.rotationDelta = normalizeRotation(target.rotationDelta + delta);
+        }
+      });
+      set({ error: null });
+    },
+
+    duplicatePage: (index) => {
+      const pages = get().edits.pages;
+      if (index < 0 || index >= pages.length) return;
+      const source = pages[index];
+      const newPageId = crypto.randomUUID();
+      commitEdit((draft) => {
+        const copyEntry: EditorPageEntry = {
+          ...source,
+          id: newPageId,
+        };
+        draft.pages.splice(index + 1, 0, copyEntry);
+
+        // Deep-clone any edits and added objects attached to the duplicated page.
+        for (const te of Object.values(draft.textEdits)) {
+          if (te.pageId === source.id) {
+            const newKey = nativeEditKey(newPageId, te.runId);
+            draft.textEdits[newKey] = { ...structuredClone(te), pageId: newPageId };
+          }
+        }
+        for (const ie of Object.values(draft.imageEdits)) {
+          if (ie.pageId === source.id) {
+            const newKey = nativeEditKey(newPageId, ie.imageId);
+            draft.imageEdits[newKey] = { ...structuredClone(ie), pageId: newPageId };
+          }
+        }
+        const clonedTexts = draft.addedTexts
+          .filter((t) => t.pageId === source.id)
+          .map((t) => ({ ...structuredClone(t), id: nextId("txt"), pageId: newPageId }));
+        const clonedImgs = draft.addedImages
+          .filter((i) => i.pageId === source.id)
+          .map((i) => ({ ...structuredClone(i), id: nextId("img"), pageId: newPageId }));
+        const clonedShapes = draft.addedShapes
+          .filter((s) => s.pageId === source.id)
+          .map((s) => ({ ...structuredClone(s), id: nextId("shp"), pageId: newPageId }));
+        const clonedAnnots = draft.addedAnnotations
+          .filter((a) => a.pageId === source.id)
+          .map((a) => ({ ...structuredClone(a), id: nextId("ann"), pageId: newPageId }));
+
+        draft.addedTexts.push(...clonedTexts);
+        draft.addedImages.push(...clonedImgs);
+        draft.addedShapes.push(...clonedShapes);
+        draft.addedAnnotations.push(...clonedAnnots);
+      });
+      set({
+        currentPage: index + 2,
+        currentPageId: newPageId,
+        selected: null,
+        error: null,
+      });
+    },
+
+    deletePage: (index) => {
+      const pages = get().edits.pages;
+      if (pages.length <= 1) {
+        set({ error: "文件至少需保留 1 頁，無法刪除最後一頁。" });
+        return;
+      }
+      if (index < 0 || index >= pages.length) return;
+      const removedId = pages[index].id;
+      commitEdit((draft) => {
+        draft.pages.splice(index, 1);
+        for (const [k, te] of Object.entries(draft.textEdits)) {
+          if (te.pageId === removedId) delete draft.textEdits[k];
+        }
+        for (const [k, ie] of Object.entries(draft.imageEdits)) {
+          if (ie.pageId === removedId) delete draft.imageEdits[k];
+        }
+        draft.addedTexts = draft.addedTexts.filter((t) => t.pageId !== removedId);
+        draft.addedImages = draft.addedImages.filter((i) => i.pageId !== removedId);
+        draft.addedShapes = draft.addedShapes.filter((s) => s.pageId !== removedId);
+        draft.addedAnnotations = draft.addedAnnotations.filter((a) => a.pageId !== removedId);
+      });
+      const nextPages = get().edits.pages;
+      const nextIdx = Math.min(index, nextPages.length - 1);
+      const nextEntry = nextPages[nextIdx];
+      set({
+        currentPage: nextIdx + 1,
+        currentPageId: nextEntry?.id ?? null,
+        selected: null,
+        error: null,
+      });
+      if (nextEntry) {
+        void ensurePageObjectsLoaded(nextEntry);
+      }
+    },
+
+    prepareInsertPdfDialog: async () => {
+      const selected = await open({
+        multiple: false,
+        title: "選擇要插入的 PDF 檔案",
+        filters: [{ name: "PDF 文件", extensions: ["pdf"] }],
+      });
+      if (typeof selected === "string") {
+        await get().prepareInsertPdf(selected);
+      }
+    },
+
+    prepareInsertPdf: async (path: string) => {
+      if (!path.toLowerCase().endsWith(".pdf")) {
+        set({ error: "請選取副檔名為 .pdf 的檔案。" });
+        return;
+      }
+      const prevPending = get().pendingInsertDoc;
+      set({ openingInsertDoc: true, error: null });
+      try {
+        const meta = await invoke<PreviewDocMeta>("open_preview_pdf", { path });
+        if (
+          prevPending &&
+          prevPending.docId !== meta.docId &&
+          !get().loadedDocs[prevPending.docId]
+        ) {
+          await releasePdfDocument(prevPending.docId);
+          void invoke("release_preview_pdfs", { docIds: [prevPending.docId] }).catch(() => {});
+        }
+        set({
+          openingInsertDoc: false,
+          pendingInsertDoc: meta,
+          insertRangeSpec: meta.pageCount === 1 ? "1" : `1-${meta.pageCount}`,
+          insertPosition: "afterSelected",
+          error: null,
+        });
+      } catch (err) {
+        set({
+          openingInsertDoc: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+
+    cancelInsertPdf: async () => {
+      const pending = get().pendingInsertDoc;
+      set({ pendingInsertDoc: null, insertRangeSpec: "" });
+      if (pending && !get().loadedDocs[pending.docId]) {
+        await releasePdfDocument(pending.docId);
+        void invoke("release_preview_pdfs", { docIds: [pending.docId] }).catch(() => {});
+      }
+    },
+
+    setInsertRangeSpec: (spec) => set({ insertRangeSpec: spec, error: null }),
+    setInsertPosition: (pos) => set({ insertPosition: pos }),
+
+    confirmInsertPages: async () => {
+      const insertDoc = get().pendingInsertDoc;
+      if (!insertDoc) return;
+      const parsed = expandPageSpecToNumbers(get().insertRangeSpec, insertDoc.pageCount);
+      if (parsed.error || parsed.pages.length === 0) {
+        set({ error: parsed.error ?? "請輸入有效的插入頁碼。" });
+        return;
+      }
+
+      const isExternal = get().previewHandle?.docId !== insertDoc.docId;
+      const newItems: EditorPageEntry[] = parsed.pages.map((p) => ({
+        id: crypto.randomUUID(),
+        docId: insertDoc.docId,
+        sourcePath: insertDoc.path,
+        sourceName: insertDoc.name,
+        sourcePage: p,
+        rotationDelta: 0,
+        isExternal,
+      }));
+
+      const curIdx = get().currentPage - 1;
+      const curLen = get().edits.pages.length;
+      const insertAt =
+        get().insertPosition === "start"
+          ? 0
+          : get().insertPosition === "afterSelected"
+            ? Math.min(curLen, curIdx + 1)
+            : curLen;
+
+      set((s) => ({
+        loadedDocs: { ...s.loadedDocs, [insertDoc.docId]: insertDoc },
+        pendingInsertDoc: null,
+        insertRangeSpec: "",
+        error: null,
+      }));
+
+      commitEdit((draft) => {
+        draft.pages.splice(insertAt, 0, ...newItems);
+      });
+
+      const target = newItems[0];
+      if (target) {
+        set({ currentPage: insertAt + 1, currentPageId: target.id, selected: null });
+        await ensurePageObjectsLoaded(target);
+      }
+    },
+
+    updateNativeText: (pageId, run, patch) => {
+      const key = nativeEditKey(pageId, run.id);
+      commitEdit((draft) => {
+        const prev = draft.textEdits[key] ?? {
+          pageId,
+          runId: run.id,
           opIndex: run.opIndex,
           opIndices: run.opIndices,
           x: run.x,
@@ -540,18 +896,19 @@ export const useEditorStore = create<EditorState>((set, get) => {
           deleted: false,
         };
         const merged: NativeTextEdit = { ...prev, ...patch };
-        // If text has non-ASCII and no fontPath chosen yet, auto-select default CJK font
         if (!merged.fontPath && /[^\x00-\x7F]/.test(merged.newText)) {
           merged.fontPath = get().defaultFontPath;
         }
-        draft.textEdits[run.id] = merged;
+        draft.textEdits[key] = merged;
       });
     },
 
-    deleteNativeText: (run) => {
+    deleteNativeText: (pageId, run) => {
+      const key = nativeEditKey(pageId, run.id);
       commitEdit((draft) => {
-        draft.textEdits[run.id] = {
-          pageNumber: run.pageNumber,
+        draft.textEdits[key] = {
+          pageId,
+          runId: run.id,
           opIndex: run.opIndex,
           opIndices: run.opIndices,
           x: run.x,
@@ -567,10 +924,12 @@ export const useEditorStore = create<EditorState>((set, get) => {
       set({ selected: null });
     },
 
-    updateNativeImage: (img, patch) => {
+    updateNativeImage: (pageId, img, patch) => {
+      const key = nativeEditKey(pageId, img.id);
       commitEdit((draft) => {
-        const prev = draft.imageEdits[img.id] ?? {
-          pageNumber: img.pageNumber,
+        const prev = draft.imageEdits[key] ?? {
+          pageId,
+          imageId: img.id,
           opIndex: img.opIndex,
           x: img.x,
           y: img.y,
@@ -578,14 +937,16 @@ export const useEditorStore = create<EditorState>((set, get) => {
           height: img.height,
           deleted: false,
         };
-        draft.imageEdits[img.id] = { ...prev, ...patch };
+        draft.imageEdits[key] = { ...prev, ...patch };
       });
     },
 
-    deleteNativeImage: (img) => {
+    deleteNativeImage: (pageId, img) => {
+      const key = nativeEditKey(pageId, img.id);
       commitEdit((draft) => {
-        draft.imageEdits[img.id] = {
-          pageNumber: img.pageNumber,
+        draft.imageEdits[key] = {
+          pageId,
+          imageId: img.id,
           opIndex: img.opIndex,
           x: img.x,
           y: img.y,
@@ -597,11 +958,11 @@ export const useEditorStore = create<EditorState>((set, get) => {
       set({ selected: null });
     },
 
-    addTextBox: (pageNumber, x, y) => {
+    addTextBox: (pageId, x, y) => {
       const id = nextId("txt");
       const item: AddedTextBox = {
         id,
-        pageNumber,
+        pageId,
         x,
         y,
         width: 180,
@@ -626,33 +987,81 @@ export const useEditorStore = create<EditorState>((set, get) => {
       });
     },
 
-    addImageFromDialog: async (pageNumber, x, y) => {
+    addImageDialogCentered: async () => {
+      const pageId = get().currentPageId;
+      if (!pageId) return;
       const selected = await open({
         multiple: false,
         title: "選擇要插入的圖片 (PNG / JPG)",
         filters: [{ name: "圖片檔案", extensions: ["png", "jpg", "jpeg"] }],
       });
       if (!selected || typeof selected !== "string") return;
-      const parts = selected.split(/[\\/]/);
+      await get().addImageFromPath(selected, pageId);
+    },
+
+    addImageFromPath: async (path, targetPageId, offsetPx = 0, explicitPos) => {
+      const pageId = targetPageId ?? get().currentPageId;
+      if (!pageId) return;
+      const entry = get().edits.pages.find((p) => p.id === pageId);
+      if (!entry) return;
+
+      const parts = path.split(/[\\/]/);
       const previewName = parts[parts.length - 1] ?? "image";
       try {
         const preview = await invoke<{ dataUrl: string; width: number; height: number }>(
           "editor_read_image_preview",
-          { path: selected },
+          { path },
         );
-        const maxDim = 180;
-        const aspect = preview.width > 0 && preview.height > 0 ? preview.width / preview.height : 4 / 3;
-        const width = aspect >= 1 ? maxDim : Math.round(maxDim * aspect);
-        const height = aspect >= 1 ? Math.round(maxDim / aspect) : maxDim;
+        // Determine effective visible page dimensions (accounting for rotation).
+        let pdfW = 595.28;
+        let pdfH = 841.89;
+        const cached = get().pageObjects[pageCacheKey(entry.docId, entry.sourcePage)];
+        if (cached) {
+          const effRot = (cached.rotation + entry.rotationDelta) % 360;
+          pdfW = effRot === 90 || effRot === 270 ? cached.height : cached.width;
+          pdfH = effRot === 90 || effRot === 270 ? cached.width : cached.height;
+        } else {
+          const docMeta = get().loadedDocs[entry.docId];
+          if (docMeta) {
+            try {
+              const pdfDoc = await acquirePdfDocument(entry.docId, docMeta.sizeBytes);
+              const page = await pdfDoc.getPage(entry.sourcePage);
+              const vp = page.getViewport({
+                scale: 1,
+                rotation: (page.rotate + entry.rotationDelta) % 360,
+              });
+              pdfW = vp.width;
+              pdfH = vp.height;
+            } catch {
+              // fall back to A4 dimensions
+            }
+          }
+        }
+
+        const maxDim = Math.min(240, Math.min(pdfW, pdfH) * 0.45);
+        const aspect =
+          preview.width > 0 && preview.height > 0 ? preview.width / preview.height : 4 / 3;
+        const width = aspect >= 1 ? Math.round(maxDim) : Math.round(maxDim * aspect);
+        const height = aspect >= 1 ? Math.round(maxDim / aspect) : Math.round(maxDim);
+
+        const defaultX = Math.max(0, Math.round(((pdfW - width) / 2 + offsetPx) * 10) / 10);
+        const defaultY = Math.max(0, Math.round(((pdfH - height) / 2 - offsetPx) * 10) / 10);
+        const x = explicitPos
+          ? Math.max(0, Math.min(pdfW - width, Math.round(explicitPos.x * 10) / 10))
+          : Math.min(pdfW - width, defaultX);
+        const y = explicitPos
+          ? Math.max(0, Math.min(pdfH - height, Math.round(explicitPos.y * 10) / 10))
+          : Math.min(pdfH - height, defaultY);
+
         const id = nextId("img");
         const item: AddedImageObject = {
           id,
-          pageNumber,
-          sourcePath: selected,
+          pageId,
+          sourcePath: path,
           previewName,
           previewDataUrl: preview.dataUrl,
           x,
-          y: Math.max(0, y - height),
+          y,
           width,
           height,
           rotation: 0,
@@ -677,11 +1086,11 @@ export const useEditorStore = create<EditorState>((set, get) => {
       });
     },
 
-    addShape: (pageNumber, kind, x, y, width, height) => {
+    addShape: (pageId, kind, x, y, width, height) => {
       const id = nextId("shp");
       const item: AddedShapeObject = {
         id,
-        pageNumber,
+        pageId,
         kind,
         x,
         y,
@@ -705,11 +1114,11 @@ export const useEditorStore = create<EditorState>((set, get) => {
       });
     },
 
-    addAnnotation: (pageNumber, x, y) => {
+    addAnnotation: (pageId, x, y) => {
       const id = nextId("ann");
       const item: AddedAnnotationObject = {
         id,
-        pageNumber,
+        pageId,
         kind: "note",
         x,
         y: Math.max(0, y - 36),
@@ -737,15 +1146,17 @@ export const useEditorStore = create<EditorState>((set, get) => {
       const sel = get().selected;
       if (!sel) return;
       if (sel.kind === "nativeText") {
-        const pageObj = get().pageObjects[sel.pageNumber];
+        const entry = get().edits.pages.find((p) => p.id === sel.pageId);
+        const pageObj = entry ? get().pageObjects[pageCacheKey(entry.docId, entry.sourcePage)] : undefined;
         const run = pageObj?.textRuns.find((r) => r.id === sel.id);
-        if (run) get().deleteNativeText(run);
+        if (run) get().deleteNativeText(sel.pageId, run);
         return;
       }
       if (sel.kind === "nativeImage") {
-        const pageObj = get().pageObjects[sel.pageNumber];
+        const entry = get().edits.pages.find((p) => p.id === sel.pageId);
+        const pageObj = entry ? get().pageObjects[pageCacheKey(entry.docId, entry.sourcePage)] : undefined;
         const img = pageObj?.images.find((i) => i.id === sel.id);
-        if (img) get().deleteNativeImage(img);
+        if (img) get().deleteNativeImage(sel.pageId, img);
         return;
       }
       commitEdit((draft) => {
@@ -783,14 +1194,14 @@ export const useEditorStore = create<EditorState>((set, get) => {
 
     pasteClipboard: () => {
       const clip = get().clipboard;
-      if (!clip) return;
-      const pageNumber = get().currentPage;
+      const pageId = get().currentPageId;
+      if (!clip || !pageId) return;
       if (clip.kind === "addedText") {
         const id = nextId("txt");
         const copy: AddedTextBox = {
           ...structuredClone(clip.data),
           id,
-          pageNumber,
+          pageId,
           x: clip.data.x + 16,
           y: Math.max(10, clip.data.y - 16),
         };
@@ -803,7 +1214,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
         const copy: AddedImageObject = {
           ...structuredClone(clip.data),
           id,
-          pageNumber,
+          pageId,
           x: clip.data.x + 16,
           y: Math.max(10, clip.data.y - 16),
         };
@@ -816,7 +1227,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
         const copy: AddedShapeObject = {
           ...structuredClone(clip.data),
           id,
-          pageNumber,
+          pageId,
           x: clip.data.x + 16,
           y: Math.max(10, clip.data.y - 16),
         };
@@ -829,7 +1240,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
         const copy: AddedAnnotationObject = {
           ...structuredClone(clip.data),
           id,
-          pageNumber,
+          pageId,
           x: clip.data.x + 16,
           y: Math.max(10, clip.data.y - 16),
         };
@@ -841,27 +1252,47 @@ export const useEditorStore = create<EditorState>((set, get) => {
     },
 
     undo: () => {
-      const { undoStack, edits, redoStack } = get();
+      const { undoStack, edits, redoStack, savedPagesSignature } = get();
       if (undoStack.length === 0) return;
       const prev = undoStack[undoStack.length - 1];
+      const currentId = get().currentPageId;
+      const nextIdx = Math.max(
+        0,
+        Math.min(
+          prev.pages.length - 1,
+          currentId ? Math.max(0, prev.pages.findIndex((p) => p.id === currentId)) : 0,
+        ),
+      );
       set({
         edits: prev,
         undoStack: undoStack.slice(0, -1),
         redoStack: [...redoStack, cloneSnapshot(edits)],
-        hasUnsavedChanges: isSnapshotDirty(prev),
+        hasUnsavedChanges: isSnapshotDirty(prev, savedPagesSignature),
+        currentPage: nextIdx + 1,
+        currentPageId: prev.pages[nextIdx]?.id ?? null,
         selected: null,
       });
     },
 
     redo: () => {
-      const { redoStack, edits, undoStack } = get();
+      const { redoStack, edits, undoStack, savedPagesSignature } = get();
       if (redoStack.length === 0) return;
       const next = redoStack[redoStack.length - 1];
+      const currentId = get().currentPageId;
+      const nextIdx = Math.max(
+        0,
+        Math.min(
+          next.pages.length - 1,
+          currentId ? Math.max(0, next.pages.findIndex((p) => p.id === currentId)) : 0,
+        ),
+      );
       set({
         edits: next,
         redoStack: redoStack.slice(0, -1),
         undoStack: [...undoStack, cloneSnapshot(edits)],
-        hasUnsavedChanges: isSnapshotDirty(next),
+        hasUnsavedChanges: isSnapshotDirty(next, savedPagesSignature),
+        currentPage: nextIdx + 1,
+        currentPageId: next.pages[nextIdx]?.id ?? null,
         selected: null,
       });
     },
@@ -881,29 +1312,121 @@ export const useEditorStore = create<EditorState>((set, get) => {
       set({ saving: true, error: null, statusMessage: "正在寫入並驗證 PDF..." });
       try {
         const { edits } = get();
+        const pageNumberById = new Map<string, number>();
+        edits.pages.forEach((p, idx) => {
+          pageNumberById.set(p.id, idx + 1);
+        });
+
+        const pagePlan = edits.pages.map((p) => ({
+          sourcePath: p.sourcePath,
+          sourcePage: p.sourcePage,
+          rotationDelta: p.rotationDelta,
+        }));
+
+        const textEdits = Object.values(edits.textEdits)
+          .filter((te) => pageNumberById.has(te.pageId))
+          .map((te) => ({
+            pageNumber: pageNumberById.get(te.pageId)!,
+            opIndex: te.opIndex,
+            opIndices: te.opIndices,
+            x: te.x,
+            y: te.y,
+            newText: te.newText,
+            fontPath: te.fontPath,
+            fontSize: te.fontSize,
+            matrixScale: te.matrixScale,
+            color: te.color,
+            deleted: te.deleted,
+          }));
+
+        const imageEdits = Object.values(edits.imageEdits)
+          .filter((ie) => pageNumberById.has(ie.pageId))
+          .map((ie) => ({
+            pageNumber: pageNumberById.get(ie.pageId)!,
+            opIndex: ie.opIndex,
+            x: ie.x,
+            y: ie.y,
+            width: ie.width,
+            height: ie.height,
+            deleted: ie.deleted,
+          }));
+
+        const addedTexts = edits.addedTexts
+          .filter((t) => pageNumberById.has(t.pageId))
+          .map((t) => ({
+            id: t.id,
+            pageNumber: pageNumberById.get(t.pageId)!,
+            x: t.x,
+            y: t.y,
+            width: t.width,
+            height: t.height,
+            text: t.text,
+            fontPath: t.fontPath,
+            fontSize: t.fontSize,
+            color: t.color,
+            align: t.align,
+            rotation: t.rotation,
+          }));
+
+        const addedImages = edits.addedImages
+          .filter((img) => pageNumberById.has(img.pageId))
+          .map((img) => ({
+            id: img.id,
+            pageNumber: pageNumberById.get(img.pageId)!,
+            sourcePath: img.sourcePath,
+            x: img.x,
+            y: img.y,
+            width: img.width,
+            height: img.height,
+            rotation: img.rotation,
+            cropTop: img.cropTop,
+            cropRight: img.cropRight,
+            cropBottom: img.cropBottom,
+            cropLeft: img.cropLeft,
+          }));
+
+        const addedShapes = edits.addedShapes
+          .filter((sh) => pageNumberById.has(sh.pageId))
+          .map((sh) => ({
+            id: sh.id,
+            pageNumber: pageNumberById.get(sh.pageId)!,
+            kind: sh.kind,
+            x: sh.x,
+            y: sh.y,
+            width: sh.width,
+            height: sh.height,
+            strokeColor: sh.strokeColor,
+            fillColor: sh.fillColor,
+            strokeWidth: sh.strokeWidth,
+            rotation: sh.rotation,
+          }));
+
+        const addedAnnotations = edits.addedAnnotations
+          .filter((an) => pageNumberById.has(an.pageId))
+          .map((an) => ({
+            id: an.id,
+            pageNumber: pageNumberById.get(an.pageId)!,
+            kind: an.kind,
+            x: an.x,
+            y: an.y,
+            width: an.width,
+            height: an.height,
+            contents: an.contents,
+            color: an.color,
+            author: an.author,
+          }));
+
         const result = await invoke<EditorSaveResult>("editor_save_document", {
           payload: {
             sourcePath: info.path,
             outputPath: dest,
-            textEdits: Object.values(edits.textEdits),
-            imageEdits: Object.values(edits.imageEdits),
-            addedTexts: edits.addedTexts,
-            addedImages: edits.addedImages.map((img) => ({
-              id: img.id,
-              pageNumber: img.pageNumber,
-              sourcePath: img.sourcePath,
-              x: img.x,
-              y: img.y,
-              width: img.width,
-              height: img.height,
-              rotation: img.rotation,
-              cropTop: img.cropTop,
-              cropRight: img.cropRight,
-              cropBottom: img.cropBottom,
-              cropLeft: img.cropLeft,
-            })),
-            addedShapes: edits.addedShapes,
-            addedAnnotations: edits.addedAnnotations,
+            pagePlan,
+            textEdits,
+            imageEdits,
+            addedTexts,
+            addedImages,
+            addedShapes,
+            addedAnnotations,
           },
         });
         const warnText =
@@ -911,6 +1434,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
         set({
           saving: false,
           hasUnsavedChanges: false,
+          savedPagesSignature: computePagesSignature(edits.pages),
           lastSavedPath: result.outputPath,
           statusMessage: `已另存並驗證完成（${result.pageCount} 頁）${warnText}`,
         });
@@ -938,3 +1462,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
     },
   };
 });
+
+export function getEditorPageCacheKey(docId: string, sourcePage: number): string {
+  return pageCacheKey(docId, sourcePage);
+}

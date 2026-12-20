@@ -4,7 +4,6 @@ export type NavPage =
   | "compress"
   | "merge"
   | "split"
-  | "pages"
   | "convert"
   | "security"
   | "settings";

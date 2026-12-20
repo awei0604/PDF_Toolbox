@@ -192,3 +192,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    let allowed = trimmed.starts_with("https://github.com/")
+        || trimmed.starts_with("https://api.github.com/")
+        || trimmed.starts_with("https://objects.githubusercontent.com/");
+    if !allowed {
+        return Err("僅允許開啟官方 GitHub HTTPS 連結。".to_string());
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("無法開啟瀏覽器：{e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("目前僅支援 Windows 平台開啟外部連結。".to_string())
+    }
+}
